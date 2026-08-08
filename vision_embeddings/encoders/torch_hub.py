@@ -10,6 +10,7 @@ import torch
 from PIL import Image
 
 from ..config import EncoderConfig
+from ..media import MediaInput, VideoFrames
 from .base import BaseEncoder
 
 logger = logging.getLogger(__name__)
@@ -18,10 +19,7 @@ logger = logging.getLogger(__name__)
 def _clean_state_dict(
     sd: dict[str, torch.Tensor],
 ) -> dict[str, torch.Tensor]:
-    return {
-        k.replace("module.", "").replace("backbone.", ""): v
-        for k, v in sd.items()
-    }
+    return {k.replace("module.", "").replace("backbone.", ""): v for k, v in sd.items()}
 
 
 def _extract_hidden(x: Any) -> torch.Tensor:
@@ -34,15 +32,29 @@ def _extract_hidden(x: Any) -> torch.Tensor:
     raise TypeError(f"Cannot extract hidden tensor from {type(x)}")
 
 
-def _image_to_video(image: Image.Image, frames: int) -> torch.Tensor:
-    """Expand single frame to video via stride-0 view (no memory duplication)."""
+def _image_to_video(image: Image.Image) -> torch.Tensor:
+    """Create a one-frame ``T x C x H x W`` video for preprocessing."""
     arr = np.array(image, dtype=np.uint8)
-    frame = torch.from_numpy(arr).permute(2, 0, 1).unsqueeze(0)
-    return frame.expand(frames, -1, -1, -1)
+    return torch.from_numpy(arr).permute(2, 0, 1).unsqueeze(0)
+
+
+def _video_frames_to_tensor(video: VideoFrames) -> torch.Tensor:
+    """Return sampled RGB frames as a zero-copy ``T x C x H x W`` tensor."""
+    if len(video) == 0:
+        raise ValueError("Cannot encode an empty or closed VideoFrames clip")
+    return video._as_tensor()
+
+
+def _media_to_video(value: MediaInput) -> torch.Tensor:
+    if isinstance(value, Image.Image):
+        return _image_to_video(value)
+    if isinstance(value, VideoFrames):
+        return _video_frames_to_tensor(value)
+    raise TypeError(f"Unsupported media input: {type(value).__name__}")
 
 
 class TorchHubEncoder(BaseEncoder):
-    """V-JEPA 2.1 — architecture from ``torch.hub``, weights from URL."""
+    """V-JEPA 2.1 encoder for still images and sampled videos."""
 
     def __init__(
         self,
@@ -56,74 +68,137 @@ class TorchHubEncoder(BaseEncoder):
         self.num_tokens = config.num_tokens
         self.device = device
         self._frames = config.frames_per_clip
+        self._device_type = torch.device(device).type
+        self._input_dtype = dtype if self._device_type == "cuda" else torch.float32
 
-        hub_kw: dict[str, Any] = dict(
-            source="github", pretrained=False,
-            trust_repo=True, skip_validation=True,
-        )
+        hub_kw: dict[str, Any] = {
+            "source": "github",
+            "pretrained": False,
+            "trust_repo": True,
+            "skip_validation": True,
+        }
 
         model = torch.hub.load(config.hub_repo, config.hub_name, **hub_kw)
         if isinstance(model, tuple):
             model = model[0]
 
         state = torch.hub.load_state_dict_from_url(
-            config.ckpt_url, map_location="cpu",
+            config.ckpt_url,
+            map_location="cpu",
+            weights_only=True,
         )
         enc_sd = _clean_state_dict(state[config.encoder_key])
         msg = model.load_state_dict(enc_sd, strict=False)
         if msg.unexpected_keys:
             logger.info("torch_hub: unexpected keys %s", msg.unexpected_keys)
 
-        self.model = model.to(device).to(memory_format=torch.channels_last).eval()
+        # V-JEPA's RoPE path expects mixed precision through autocast. Casting
+        # model parameters to half promotes Q/K back to float32 while V stays
+        # half, which makes SDPA reject the forward pass.
+        self.model = model.to(device=device).eval()
 
         self._hub_processor = torch.hub.load(
-            config.hub_repo, "vjepa2_preprocessor",
-            crop_size=config.resolution, **hub_kw,
+            config.hub_repo,
+            "vjepa2_preprocessor",
+            crop_size=config.resolution,
+            **hub_kw,
         )
 
+        eager_model = self.model
         if compile_model:
             try:
                 logger.info("Compiling model (first batch will be slow)...")
-                self.model = torch.compile(self.model)
-            except Exception:
-                logger.warning("torch.compile unavailable, continuing without")
-
-        # Warmup
-        self._warmup(config.resolution)
+                self.model = torch.compile(eager_model, dynamic=True)
+                self._warmup(config.resolution)
+            except Exception as exc:
+                logger.warning("torch.compile failed, retrying eager: %s", exc)
+                self.model = eager_model
+                self._warmup(config.resolution)
+        else:
+            self._warmup(config.resolution)
 
     def _warmup(self, resolution: int) -> None:
         logger.info("Warming up torch_hub encoder...")
         dummy = [Image.new("RGB", (resolution, resolution))]
         with torch.inference_mode():
             self.encode_batch(dummy)
-        if self.device != "cpu":
+        if self._device_type == "cuda":
             torch.cuda.synchronize()
         logger.info("Warmup complete")
 
-    def preprocess(self, images: list[Image.Image]) -> torch.Tensor:
-        """CPU-only: images -> batched preprocessed tensor (pinned)."""
+    def preprocess(self, media: list[MediaInput]) -> torch.Tensor:
+        """Run the CPU processor on ordered TCHW clips and batch as BCTHW.
+
+        Sampled videos keep every frame. Stills are processed once, then
+        expanded along time after transfer to the model device.
+        """
+        videos = [_media_to_video(value) for value in media]
+        temporal_sizes = {video.shape[0] for video in videos}
+        if len(temporal_sizes) > 1:
+            raise ValueError(
+                "A video batch cannot mix incompatible temporal sizes: "
+                f"{sorted(temporal_sizes)}"
+            )
+
         clips = []
-        for img in images:
-            video = _image_to_video(img, self._frames)
+        for video in videos:
             processed = self._hub_processor(video)
             if isinstance(processed, (list, tuple)):
                 processed = processed[0]
             if not isinstance(processed, torch.Tensor):
                 processed = torch.as_tensor(processed)
             if processed.ndim == 4:
+                if processed.shape[1] != video.shape[0]:
+                    raise ValueError(
+                        "TorchHub processor must return C x T x H x W with "
+                        f"T={video.shape[0]}, got {tuple(processed.shape)}"
+                    )
                 processed = processed.unsqueeze(0)
+            elif (
+                processed.ndim != 5
+                or processed.shape[0] != 1
+                or processed.shape[2] != video.shape[0]
+            ):
+                raise ValueError(
+                    "TorchHub processor must return C x T x H x W or "
+                    f"1 x C x T x H x W, got {tuple(processed.shape)}"
+                )
             clips.append(processed)
-        batch = torch.cat(clips, dim=0)
-        if self.device != "cpu":
-            batch = batch.pin_memory()
-        return batch
+        if self._device_type != "cuda":
+            return torch.cat(clips, dim=0)
+        if any(clip.device.type == "cuda" for clip in clips):
+            return torch.cat(
+                [clip.to(self.device, non_blocking=True) for clip in clips]
+            )
+
+        # Concatenate straight into pinned storage, avoiding a pageable batch
+        # allocation followed by a second full-batch copy in pin_memory().
+        shape = (sum(clip.shape[0] for clip in clips), *clips[0].shape[1:])
+        batch = torch.empty(
+            shape,
+            dtype=clips[0].dtype,
+            device="cpu",
+            pin_memory=True,
+        )
+        return torch.cat(clips, dim=0, out=batch)
 
     @torch.inference_mode()
     def encode_preprocessed(self, batch: torch.Tensor) -> torch.Tensor:
         """GPU: preprocessed batch tensor -> embeddings on CPU."""
-        batch = batch.to(self.device, non_blocking=True)
-        return _extract_hidden(self.model(batch)).to(torch.float16).cpu()
+        batch = batch.to(
+            device=self.device,
+            non_blocking=self._device_type == "cuda",
+        )
+        if batch.ndim == 5 and batch.shape[2] == 1 and self._frames != 1:
+            batch = batch.expand(-1, -1, self._frames, -1, -1)
+        with torch.autocast(
+            device_type=self._device_type,
+            dtype=self._input_dtype,
+            enabled=self._device_type == "cuda",
+        ):
+            hidden = _extract_hidden(self.model(batch))
+        return hidden.to(device="cpu", dtype=torch.float16)
 
     @torch.inference_mode()
-    def encode_batch(self, images: list[Image.Image]) -> torch.Tensor:
-        return self.encode_preprocessed(self.preprocess(images))
+    def encode_batch(self, media: list[MediaInput]) -> torch.Tensor:
+        return self.encode_preprocessed(self.preprocess(media))

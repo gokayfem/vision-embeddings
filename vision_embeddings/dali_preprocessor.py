@@ -1,7 +1,6 @@
 """Optional NVIDIA DALI GPU-accelerated image preprocessing.
 
-Decodes, resizes, and normalizes images entirely on GPU — bypasses
-PIL and the CPU image processing bottleneck.
+Resizes and normalizes decoded RGB images on GPU.
 
 Requires: ``pip install nvidia-dali-cuda120`` (or your CUDA version).
 Falls back gracefully if DALI is not installed.
@@ -20,6 +19,7 @@ logger = logging.getLogger(__name__)
 _DALI_AVAILABLE = False
 try:
     from nvidia.dali import fn, pipeline_def, types  # type: ignore[import-untyped]
+
     _DALI_AVAILABLE = True
 except ImportError:
     pass
@@ -30,14 +30,10 @@ def is_available() -> bool:
 
 
 class DALIPreprocessor:
-    """GPU-resident image decode + resize + normalize via NVIDIA DALI.
+    """GPU-resident resize + normalize for decoded RGB images.
 
-    Replaces the CPU-bound ``AutoImageProcessor`` for HF vision encoders.
-    All work happens on GPU — the output is a CUDA tensor ready for the model.
-
-    The DALI pipeline is built once at a fixed max batch size and reused
-    across calls. Smaller batches are padded with dummy images and the
-    output is sliced.
+    The DALI pipeline is built once at a fixed maximum batch size and reused
+    across calls. DALI accepts smaller batches without padding.
     """
 
     def __init__(
@@ -63,8 +59,6 @@ class DALIPreprocessor:
 
         # Build the pipeline once with the max batch size
         self._pipe = self._build_pipeline(max_batch_size)
-        # Dummy image for padding short batches
-        self._dummy = np.zeros((10, 10, 3), dtype=np.uint8)
 
     def _build_pipeline(self, batch_size: int):
         resize = self.resize
@@ -75,12 +69,18 @@ class DALIPreprocessor:
 
         @pipeline_def(batch_size=batch_size, num_threads=4, device_id=device_id)
         def _pipe():
-            raw = fn.external_source(name="images", device="cpu")
+            raw = fn.external_source(
+                name="images",
+                device="cpu",
+                layout="HWC",
+                dtype=types.UINT8,
+                ndim=3,
+            )
             gpu = raw.gpu()
             resized = fn.resize(
                 gpu,
                 resize_shorter=resize,
-                interp_type=types.INTERP_TRIANGULAR,
+                interp_type=types.INTERP_CUBIC,
             )
             cropped = fn.crop(
                 resized,
@@ -93,7 +93,7 @@ class DALIPreprocessor:
                 mean=[m * 255.0 for m in mean],
                 std=[s * 255.0 for s in std],
                 dtype=types.FLOAT,
-                output_layout="CHW",
+                output_layout="HWC",
             )
             return normalized
 
@@ -110,7 +110,10 @@ class DALIPreprocessor:
         Returns ``[batch, 3, crop, crop]`` float32 CUDA tensor, normalized.
         """
         real_count = len(images)
-        arrays = [np.asarray(img.convert("RGB"), dtype=np.uint8) for img in images]
+        arrays = [
+            np.asarray(img if img.mode == "RGB" else img.convert("RGB"), dtype=np.uint8)
+            for img in images
+        ]
 
         # Rebuild pipeline if batch exceeds max (rare)
         if real_count > self._max_batch_size:
@@ -118,12 +121,8 @@ class DALIPreprocessor:
             self._pipe = self._build_pipeline(real_count)
             self._max_batch_size = real_count
 
-        # Pad to max_batch_size with dummy images
-        while len(arrays) < self._max_batch_size:
-            arrays.append(self._dummy)
-
         self._pipe.feed_input("images", arrays)
         (out,) = self._pipe.run()
 
-        tensor = out.as_tensor()  # [max_batch_size, 3, crop, crop] on GPU
-        return tensor[:real_count]  # slice to actual batch size
+        tensor = torch.from_dlpack(out.as_tensor())
+        return tensor.permute(0, 3, 1, 2).clone(memory_format=torch.preserve_format)

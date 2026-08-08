@@ -1,5 +1,5 @@
-"""HuggingFace video-model encoder (V-JEPA 2) — encodes still images as
-repeated-frame clips."""
+"""HuggingFace video-model encoder (V-JEPA 2) for sampled videos and
+stride-zero repeated-frame still-image clips."""
 
 from __future__ import annotations
 
@@ -10,6 +10,7 @@ import torch
 from PIL import Image
 
 from ..config import EncoderConfig
+from ..media import MediaInput, VideoFrames
 from .base import BaseEncoder
 
 logger = logging.getLogger(__name__)
@@ -19,15 +20,49 @@ def _image_to_video(image: Image.Image, frames: int) -> torch.Tensor:
     """PIL image -> ``T x C x H x W`` uint8 tensor (identical frames).
 
     Uses expand (stride-0 view) to avoid allocating ``frames`` copies.
-    The processor will copy into its own buffer during normalization.
+    The processor handles the one writable spatial copy without mutating it.
     """
-    arr = np.array(image, dtype=np.uint8)  # np.array (not asarray) → writable copy
+    arr = np.array(image, dtype=np.uint8)
     frame = torch.from_numpy(arr).permute(2, 0, 1).unsqueeze(0)
     return frame.expand(frames, -1, -1, -1)
 
 
+def _video_frames_to_tensor(video: VideoFrames) -> torch.Tensor:
+    """Return sampled RGB frames as a zero-copy ``T x C x H x W`` tensor."""
+    if len(video) == 0:
+        raise ValueError("Cannot encode an empty or closed VideoFrames clip")
+    return video._as_tensor()
+
+
+def _media_to_video(value: MediaInput) -> torch.Tensor:
+    if isinstance(value, Image.Image):
+        # The real temporal expansion remains on-device after preprocessing.
+        return _image_to_video(value, 1)
+    if isinstance(value, VideoFrames):
+        return _video_frames_to_tensor(value)
+    raise TypeError(f"Unsupported media input: {type(value).__name__}")
+
+
+def _validate_temporal_batch(media: list[MediaInput]) -> None:
+    temporal_sizes: set[int] = set()
+    for value in media:
+        if isinstance(value, Image.Image):
+            temporal_sizes.add(1)
+        elif isinstance(value, VideoFrames):
+            if len(value) == 0:
+                raise ValueError("Cannot encode an empty or closed VideoFrames clip")
+            temporal_sizes.add(len(value))
+        else:
+            raise TypeError(f"Unsupported media input: {type(value).__name__}")
+    if len(temporal_sizes) > 1:
+        raise ValueError(
+            "A video batch cannot mix incompatible temporal sizes: "
+            f"{sorted(temporal_sizes)}"
+        )
+
+
 class HFVideoEncoder(BaseEncoder):
-    """V-JEPA 2 via HuggingFace — images are broadcast across frames."""
+    """V-JEPA 2 via HuggingFace for still images and sampled videos."""
 
     def __init__(
         self,
@@ -42,55 +77,100 @@ class HFVideoEncoder(BaseEncoder):
         self.embed_dim = config.embed_dim
         self.num_tokens = config.num_tokens
         self.device = device
+        self._device = torch.device(device)
+        self._dtype = dtype if self._device.type != "cpu" else torch.float32
         self._frames = config.frames_per_clip
 
-        self.processor = AutoVideoProcessor.from_pretrained(config.model_id)
-        self.model = AutoModel.from_pretrained(
-            config.model_id, torch_dtype=dtype,
-        ).to(device).to(memory_format=torch.channels_last).eval()
+        if config.trust_remote_code and not config.revision:
+            raise ValueError("trust_remote_code requires an immutable model revision")
+        revision = config.revision or None
+        self.processor = AutoVideoProcessor.from_pretrained(
+            config.model_id,
+            revision=revision,
+            trust_remote_code=config.trust_remote_code,
+        )
+        self.model = (
+            AutoModel.from_pretrained(
+                config.model_id,
+                revision=revision,
+                trust_remote_code=config.trust_remote_code,
+                dtype=self._dtype,
+            )
+            .to(self._device)
+            .eval()
+        )
 
+        eager_model = self.model
         if compile_model:
             try:
                 logger.info("Compiling model (first batch will be slow)...")
-                self.model = torch.compile(self.model)
-            except Exception:
-                logger.warning("torch.compile unavailable, continuing without")
-
-        # Warmup
-        self._warmup(config.resolution)
+                self.model = torch.compile(eager_model, dynamic=True)
+                self._warmup(config.resolution)
+            except Exception as exc:
+                logger.warning("torch.compile failed, retrying eager: %s", exc)
+                self.model = eager_model
+                self._warmup(config.resolution)
+        else:
+            self._warmup(config.resolution)
 
     def _warmup(self, resolution: int) -> None:
         logger.info("Warming up video encoder...")
         dummy = [Image.new("RGB", (resolution, resolution))]
         with torch.inference_mode():
             self.encode_batch(dummy)
-        if self.device != "cpu":
-            torch.cuda.synchronize()
+        if self._device.type == "cuda":
+            torch.cuda.synchronize(self._device)
         logger.info("Warmup complete")
 
-    def preprocess(self, images: list[Image.Image]) -> dict[str, torch.Tensor]:
-        """CPU-only: images -> processor output dict (pinned)."""
-        videos = [_image_to_video(img, self._frames) for img in images]
+    def preprocess(self, media: list[MediaInput]) -> dict[str, torch.Tensor]:
+        """Convert media to ordered TCHW clips and run the CPU processor.
+
+        Still images deliberately use a one-frame clip here. Their configured
+        temporal expansion happens after transfer to the model device.
+        """
+        _validate_temporal_batch(media)
+        videos = [_media_to_video(value) for value in media]
         inputs = self.processor(videos, return_tensors="pt")
-        if self.device != "cpu":
-            for k in inputs:
-                if torch.is_tensor(inputs[k]):
-                    inputs[k] = inputs[k].pin_memory()
+        if self._device.type != "cpu":
+            for key, value in inputs.items():
+                if (
+                    torch.is_tensor(value)
+                    and value.device.type == "cpu"
+                    and not value.is_pinned()
+                ):
+                    inputs[key] = value.pin_memory()
         return inputs
 
     @torch.inference_mode()
     def encode_preprocessed(self, inputs: dict[str, torch.Tensor]) -> torch.Tensor:
         """GPU: preprocessed inputs -> embeddings on CPU."""
-        dev_inputs = {
-            k: v.to(self.device, non_blocking=True) if torch.is_tensor(v) else v
-            for k, v in inputs.items()
-        }
+        video_input_names = getattr(self.processor, "model_input_names", ())
+        dev_inputs = {}
+        for key, value in inputs.items():
+            if not torch.is_tensor(value):
+                dev_inputs[key] = value
+                continue
+
+            value = value.to(
+                device=self._device,
+                dtype=self._dtype if value.is_floating_point() else value.dtype,
+                non_blocking=True,
+            )
+            if (
+                key in video_input_names
+                and value.ndim == 5
+                and value.shape[1] == 1
+                and self._frames != 1
+            ):
+                value = value.expand(-1, self._frames, -1, -1, -1)
+            dev_inputs[key] = value
+
         if hasattr(self.model, "get_vision_features"):
             tokens = self.model.get_vision_features(**dev_inputs)
         else:
             tokens = self.model(**dev_inputs).last_hidden_state
-        return tokens.to(torch.float16).cpu()
+        return tokens.to(device="cpu", dtype=torch.float16)
 
     @torch.inference_mode()
-    def encode_batch(self, images: list[Image.Image]) -> torch.Tensor:
-        return self.encode_preprocessed(self.preprocess(images))
+    def encode_batch(self, media: list[MediaInput]) -> torch.Tensor:
+        return self.encode_preprocessed(self.preprocess(media))

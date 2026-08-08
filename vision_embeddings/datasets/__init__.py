@@ -7,9 +7,9 @@ from .defaults import CAULDRON_SUBSETS, DEFAULT_DATASETS
 
 __all__ = [
     "CAULDRON_SUBSETS",
-    "register_dataset",
     "get_dataset",
     "list_datasets",
+    "register_dataset",
 ]
 
 _REGISTRY: dict[str, DatasetConfig] = {**DEFAULT_DATASETS}

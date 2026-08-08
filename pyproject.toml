@@ -19,19 +19,36 @@ classifiers = [
 ]
 dependencies = [
     "torch>=2.1.0",
-    "transformers>=4.48.0",
-    "datasets>=3.0.0",
+    "transformers>=5.2.0,<5.15.0",
+    "torchvision>=0.16.0",
+    "datasets>=3.0.0,<4",
     "safetensors>=0.4.0",
     "huggingface-hub>=0.20.0",
     "Pillow>=10.0.0",
+    "pillow-avif-plugin>=1.4.0",
     "tqdm>=4.65.0",
     "accelerate>=0.25.0",
     "numpy>=1.24.0",
+    "av>=12.0.0",
 ]
 
 [project.optional-dependencies]
-vjepa = ["timm", "einops"]
-all = ["timm", "einops"]
+vjepa = ["timm", "einops", "opencv-python>=4.8.0"]
+nvdec = ["PyNvVideoCodec==2.2.0"]
+all = ["timm", "einops", "opencv-python>=4.8.0"]
+dev = ["pytest>=8.0,<9", "ruff>=0.9,<1"]
+
+[tool.pytest.ini_options]
+minversion = "8.0"
+testpaths = ["tests"]
+addopts = ["--strict-config", "--strict-markers"]
+
+[tool.ruff]
+target-version = "py310"
+line-length = 88
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "I", "UP", "RUF100"]
 
 [project.scripts]
 vision-embeddings = "vision_embeddings.__main__:main"

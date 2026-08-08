@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 
 import torch
 
@@ -17,39 +18,63 @@ def main() -> None:
         description="Cache vision/video encoder embeddings for VLM datasets",
     )
     parser.add_argument(
-        "--encoder", type=str, default="siglip2-so400m-384",
+        "--encoder",
+        type=str,
+        default="siglip2-so400m-384",
         choices=list_encoders(),
         help="Encoder name (default: siglip2-so400m-384)",
     )
     parser.add_argument(
-        "--datasets", type=str, required=True,
+        "--datasets",
+        type=str,
         help="Comma-separated names, or: all | cauldron_all | standard",
     )
-    parser.add_argument("--hf-org", type=str, required=True)
+    parser.add_argument("--hf-org", type=str)
     parser.add_argument(
-        "--batch-size", type=int, default=0,
+        "--batch-size",
+        type=int,
+        default=0,
         help="Images per batch (0 = auto-detect max that fits VRAM)",
     )
     parser.add_argument("--shard-size", type=int, default=1000)
     parser.add_argument("--max-images", type=int, default=0)
     parser.add_argument(
-        "--save-mode", type=str, default="tokens",
+        "--workers",
+        type=int,
+        default=4,
+        help="Parallel image preparation workers (default: 4)",
+    )
+    parser.add_argument(
+        "--save-mode",
+        type=str,
+        default="tokens",
         choices=["tokens", "pooled", "both"],
         help="tokens=full last_hidden_state, pooled=mean, both=both",
     )
-    parser.add_argument("--hf-token", type=str, default=None)
     parser.add_argument("--output-dir", type=str, default="/tmp/embedding_cache")
     parser.add_argument("--device", type=str, default="cuda")
-    parser.add_argument("--compile", action="store_true",
-                        help="Enable torch.compile (off by default)")
-    parser.add_argument("--dtype", type=str, default="float16",
-                        choices=["float16", "bfloat16"])
-    parser.add_argument("--use-dali", action="store_true",
-                        help="Use NVIDIA DALI for GPU preprocessing (requires nvidia-dali)")
+    parser.add_argument(
+        "--compile", action="store_true", help="Enable torch.compile (off by default)"
+    )
+    parser.add_argument(
+        "--dtype", type=str, default="float16", choices=["float16", "bfloat16"]
+    )
+    parser.add_argument(
+        "--use-dali",
+        action="store_true",
+        help="Use NVIDIA DALI for GPU preprocessing (requires nvidia-dali)",
+    )
+    parser.add_argument(
+        "--video-backend",
+        choices=["pyav", "nvdec"],
+        default="pyav",
+        help="Video decoder: portable PyAV or optional NVIDIA NVDEC",
+    )
     parser.add_argument("--list-datasets", action="store_true")
     parser.add_argument("--list-encoders", action="store_true")
 
     args = parser.parse_args()
+    hf_token = os.environ.get("HF_TOKEN")
 
     if args.list_datasets:
         for d in list_datasets():
@@ -60,13 +85,28 @@ def main() -> None:
             c = get_encoder_config(name)
             print(f"  {name:25s}  {c.model_id}  [{c.loader}]")
         return
+    if not args.datasets:
+        parser.error("--datasets is required unless using a listing mode")
+    if not args.hf_org:
+        parser.error("--hf-org is required unless using a listing mode")
+    if args.batch_size < 0:
+        parser.error("--batch-size must be zero (auto) or positive")
+    if args.max_images < 0:
+        parser.error("--max-images must be zero (unlimited) or positive")
+    if args.workers <= 0:
+        parser.error("--workers must be positive")
 
     if args.shard_size <= 0:
         parser.error("--shard-size must be positive")
 
     standard = [
-        "textvqa", "gqa", "a_okvqa", "vqav2",
-        "coco", "okvqa", "visual_genome",
+        "textvqa",
+        "gqa",
+        "a_okvqa",
+        "vqav2",
+        "coco",
+        "okvqa",
+        "visual_genome",
     ]
     if args.datasets == "all":
         ds_names = list_datasets()
@@ -92,7 +132,10 @@ def main() -> None:
     if batch_size <= 0:
         print("Auto-detecting optimal batch size...")
         batch_size = find_optimal_batch_size(
-            encoder, resolution=enc_config.resolution,
+            encoder,
+            resolution=enc_config.resolution,
+            frames_per_clip=enc_config.frames_per_clip,
+            max_batch=16 if enc_config.frames_per_clip > 1 else 512,
         )
 
     print(f"Encoder   : {enc_config.model_id}  [{enc_config.loader}]")
@@ -101,6 +144,7 @@ def main() -> None:
     print(f"Save mode : {args.save_mode}")
     print(f"Upload    : {args.hf_org}/<encoder>-<dataset>\n")
 
+    failures: list[str] = []
     for ds_name in ds_names:
         ds_config = get_dataset(ds_name)
         repo_id = f"{args.hf_org}/{args.encoder}-{ds_name}"
@@ -116,12 +160,17 @@ def main() -> None:
                 batch_size=batch_size,
                 max_images=args.max_images,
                 save_mode=args.save_mode,
-                hf_token=args.hf_token,
+                hf_token=hf_token,
+                num_prep_workers=args.workers,
+                video_backend=args.video_backend,
                 delete_local=True,
             )
         except Exception as exc:
+            failures.append(ds_name)
             print(f"ERROR {ds_name}: {exc}")
-            continue
+
+    if failures:
+        parser.exit(1, f"Failed datasets: {', '.join(failures)}\n")
 
 
 if __name__ == "__main__":

@@ -9,17 +9,19 @@ from .base import BaseEncoder
 from .defaults import DEFAULT_ENCODERS
 from .hf_video import HFVideoEncoder
 from .hf_vision import HFVisionEncoder
+from .qwen35 import Qwen35Encoder
 from .torch_hub import TorchHubEncoder
 
 __all__ = [
     "BaseEncoder",
-    "HFVisionEncoder",
     "HFVideoEncoder",
+    "HFVisionEncoder",
+    "Qwen35Encoder",
     "TorchHubEncoder",
     "create_encoder",
-    "register_encoder",
     "get_encoder_config",
     "list_encoders",
+    "register_encoder",
 ]
 
 _REGISTRY: dict[str, EncoderConfig] = {**DEFAULT_ENCODERS}
@@ -28,6 +30,7 @@ _LOADER_MAP: dict[str, type[BaseEncoder]] = {
     "hf_vision": HFVisionEncoder,
     "hf_video": HFVideoEncoder,
     "torch_hub": TorchHubEncoder,
+    "qwen35": Qwen35Encoder,
 }
 
 
@@ -63,10 +66,18 @@ def create_encoder(
     cls = _LOADER_MAP.get(config.loader)
     if cls is None:
         raise ValueError(
-            f"No loader for '{config.loader}'. "
-            f"Available: {list(_LOADER_MAP.keys())}"
+            f"No loader for '{config.loader}'. Available: {list(_LOADER_MAP.keys())}"
         )
-    kwargs: dict = dict(device=device, dtype=dtype, compile_model=compile_model)
+    if torch.device(device).type == "cuda":
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
+        torch.backends.cudnn.benchmark = True
+        torch.set_float32_matmul_precision("high")
+    kwargs: dict[str, object] = {
+        "device": device,
+        "dtype": dtype,
+        "compile_model": compile_model,
+    }
     # Only HFVisionEncoder supports DALI
     if use_dali and cls is HFVisionEncoder:
         kwargs["use_dali"] = True

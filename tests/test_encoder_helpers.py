@@ -1,0 +1,506 @@
+from __future__ import annotations
+
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+import torch
+from PIL import Image
+
+from vision_embeddings.encoders.hf_video import (
+    HFVideoEncoder,
+)
+from vision_embeddings.encoders.hf_video import (
+    _image_to_video as hf_image_to_video,
+)
+from vision_embeddings.encoders.hf_vision import HFVisionEncoder
+from vision_embeddings.encoders.qwen35 import (
+    _bucket_patches,
+    _UniformSDPAAttention,
+)
+from vision_embeddings.encoders.torch_hub import (
+    TorchHubEncoder,
+    _clean_state_dict,
+    _extract_hidden,
+)
+from vision_embeddings.encoders.torch_hub import (
+    _image_to_video as hub_image_to_video,
+)
+from vision_embeddings.media import VideoFrames
+
+
+def test_hf_image_to_video_broadcasts_frames_without_copying():
+    pixels = np.arange(2 * 3 * 3, dtype=np.uint8).reshape(2, 3, 3)
+    image = Image.fromarray(pixels, mode="RGB")
+
+    video = hf_image_to_video(image, frames=4)
+
+    assert video.shape == (4, 3, 2, 3)
+    assert video.dtype == torch.uint8
+    assert video.stride(0) == 0
+    assert video[0].data_ptr() == video[-1].data_ptr()
+    expected = torch.from_numpy(pixels).permute(2, 0, 1)
+    assert torch.equal(video[0], expected)
+    assert torch.equal(video[-1], expected)
+
+
+def test_torch_hub_image_preparation_uses_one_tchw_frame():
+    pixels = np.arange(2 * 3 * 3, dtype=np.uint8).reshape(2, 3, 3)
+    image = Image.fromarray(pixels, mode="RGB")
+
+    video = hub_image_to_video(image)
+
+    assert video.shape == (1, 3, 2, 3)
+    assert video.dtype == torch.uint8
+    assert torch.equal(video[0], torch.from_numpy(pixels).permute(2, 0, 1))
+
+
+@pytest.mark.parametrize(
+    "container",
+    [
+        lambda hidden: hidden,
+        lambda hidden: (hidden, "auxiliary"),
+        lambda hidden: [hidden, "auxiliary"],
+        lambda hidden: SimpleNamespace(last_hidden_state=hidden),
+    ],
+    ids=["tensor", "tuple", "list", "model-output"],
+)
+def test_extract_hidden_accepts_supported_model_outputs(container):
+    hidden = torch.randn(2, 3, 4)
+
+    assert _extract_hidden(container(hidden)) is hidden
+
+
+@pytest.mark.parametrize("output", [object(), (), [object()]])
+def test_extract_hidden_rejects_outputs_without_a_hidden_tensor(output):
+    with pytest.raises(TypeError, match="Cannot extract hidden tensor"):
+        _extract_hidden(output)
+
+
+def test_clean_state_dict_removes_checkpoint_wrapper_prefixes():
+    encoder_weight = torch.randn(2, 2)
+    encoder_bias = torch.randn(2)
+    state = {
+        "module.backbone.layer.weight": encoder_weight,
+        "backbone.layer.bias": encoder_bias,
+        "head.weight": torch.randn(2, 2),
+    }
+
+    cleaned = _clean_state_dict(state)
+
+    assert set(cleaned) == {"layer.weight", "layer.bias", "head.weight"}
+    assert cleaned["layer.weight"] is encoder_weight
+    assert cleaned["layer.bias"] is encoder_bias
+    assert cleaned["head.weight"] is state["head.weight"]
+    assert set(state) == {
+        "module.backbone.layer.weight",
+        "backbone.layer.bias",
+        "head.weight",
+    }
+
+
+class _RecordingImageProcessor:
+    def __init__(self, pixel_values: torch.Tensor) -> None:
+        self.pixel_values = pixel_values
+        self.images = None
+
+    def __call__(self, *, images, return_tensors):
+        self.images = images
+        assert return_tensors == "pt"
+        return {"pixel_values": self.pixel_values}
+
+
+@pytest.mark.parametrize("already_channels_last", [False, True])
+def test_hf_vision_preprocess_returns_channels_last_without_unneeded_copy(
+    already_channels_last,
+):
+    pixels = torch.randn(2, 3, 4, 5)
+    if already_channels_last:
+        pixels = pixels.contiguous(memory_format=torch.channels_last)
+    images = [Image.new("RGB", (5, 4)), Image.new("RGB", (5, 4))]
+    processor = _RecordingImageProcessor(pixels)
+    encoder = HFVisionEncoder.__new__(HFVisionEncoder)
+    encoder._dali = None
+    encoder.processor = processor
+    encoder.device = "cpu"
+    encoder._model_device = torch.device("cpu")
+
+    prepared = encoder.preprocess(images)
+
+    assert processor.images is images
+    assert prepared.is_contiguous(memory_format=torch.channels_last)
+    assert torch.equal(prepared, pixels)
+    assert (prepared is pixels) is already_channels_last
+
+
+class _RecordingVisionModel(torch.nn.Module):
+    def __init__(self, output: torch.Tensor, dtype: torch.dtype) -> None:
+        super().__init__()
+        self.anchor = torch.nn.Parameter(torch.empty(0, dtype=dtype))
+        self.output = output
+        self.pixel_values = None
+
+    def forward(self, *, pixel_values):
+        self.pixel_values = pixel_values
+        return SimpleNamespace(last_hidden_state=self.output)
+
+
+@pytest.mark.parametrize(
+    ("input_dtype", "same_input"),
+    [(torch.float32, True), (torch.float64, False)],
+    ids=["already-matching", "dtype-conversion"],
+)
+def test_hf_vision_encode_converts_only_when_required(input_dtype, same_input):
+    output = torch.randn(2, 3, 4, dtype=torch.float16)
+    model = _RecordingVisionModel(output, dtype=torch.float32)
+    encoder = HFVisionEncoder.__new__(HFVisionEncoder)
+    encoder.model = model
+    encoder.device = "cpu"
+    encoder._model_device = torch.device("cpu")
+    encoder.dtype = torch.float32
+    pixel_values = torch.randn(2, 3, 4, 5, dtype=input_dtype)
+
+    encoded = encoder.encode_preprocessed(pixel_values)
+
+    assert model.pixel_values.dtype == torch.float32
+    assert (model.pixel_values is pixel_values) is same_input
+    assert encoded is output
+    assert encoded.device.type == "cpu"
+    assert encoded.dtype == torch.float16
+
+
+@pytest.mark.parametrize("output_dtype", [torch.float16, torch.float32])
+def test_hf_vision_encode_guarantees_cpu_float16_output(output_dtype):
+    output = torch.randn(2, 3, 4, dtype=output_dtype)
+    model = _RecordingVisionModel(output, dtype=torch.float32)
+    encoder = HFVisionEncoder.__new__(HFVisionEncoder)
+    encoder.model = model
+    encoder.device = "cpu"
+    encoder._model_device = torch.device("cpu")
+    encoder.dtype = torch.float32
+
+    encoded = encoder.encode_preprocessed(torch.randn(2, 3, 4, 5))
+
+    assert encoded.device.type == "cpu"
+    assert encoded.dtype == torch.float16
+    assert torch.equal(encoded, output.to(torch.float16))
+    assert (encoded is output) is (output_dtype == torch.float16)
+
+
+class _RecordingVideoProcessor:
+    model_input_names = ("pixel_values_videos",)
+
+    def __init__(self) -> None:
+        self.videos = None
+        self.result = {"pixel_values_videos": torch.randn(2, 3)}
+
+    def __call__(self, videos, *, return_tensors):
+        self.videos = videos
+        assert return_tensors == "pt"
+        return self.result
+
+
+def test_hf_video_preprocess_keeps_safe_cpu_processor_outputs():
+    images = [Image.new("RGB", (3, 2), color=(index, 2, 3)) for index in range(2)]
+    processor = _RecordingVideoProcessor()
+    encoder = HFVideoEncoder.__new__(HFVideoEncoder)
+    encoder.processor = processor
+    encoder.device = "cpu"
+    encoder._device = torch.device("cpu")
+    encoder._frames = 3
+
+    prepared = encoder.preprocess(images)
+
+    assert prepared is processor.result
+    assert len(processor.videos) == len(images)
+    assert all(video.shape == (1, 3, 2, 3) for video in processor.videos)
+
+
+class _RecordingVideoModel:
+    def __init__(self, output: torch.Tensor) -> None:
+        self.output = output
+        self.inputs = None
+
+    def get_vision_features(self, **inputs):
+        self.inputs = inputs
+        return self.output
+
+
+@pytest.mark.parametrize(
+    ("input_dtype", "shares_input_storage"),
+    [(torch.float32, True), (torch.float64, False)],
+    ids=["already-matching", "dtype-conversion"],
+)
+def test_hf_video_encode_expands_only_the_temporal_view(
+    input_dtype,
+    shares_input_storage,
+):
+    video = torch.randn(2, 1, 3, 2, 2, dtype=input_dtype)
+    attention_mask = torch.ones(2, 1, dtype=torch.int64)
+    output = torch.randn(2, 5, 4, dtype=torch.float16)
+    model = _RecordingVideoModel(output)
+    encoder = HFVideoEncoder.__new__(HFVideoEncoder)
+    encoder._device = torch.device("cpu")
+    encoder._dtype = torch.float32
+    encoder._frames = 4
+    encoder.processor = _RecordingVideoProcessor()
+    encoder.model = model
+
+    encoded = encoder.encode_preprocessed(
+        {"pixel_values_videos": video, "attention_mask": attention_mask}
+    )
+
+    expanded = model.inputs["pixel_values_videos"]
+    assert expanded.shape == (2, 4, 3, 2, 2)
+    assert expanded.dtype == torch.float32
+    assert expanded.stride(1) == 0
+    assert (expanded.data_ptr() == video.data_ptr()) is shares_input_storage
+    materialized = video.to(torch.float32).repeat(1, 4, 1, 1, 1)
+    assert torch.equal(expanded, materialized)
+    assert model.inputs["attention_mask"] is attention_mask
+    assert encoded is output
+    assert encoded.device.type == "cpu"
+    assert encoded.dtype == torch.float16
+
+
+class _HubProcessor:
+    def __init__(self, kind: str, processed: torch.Tensor) -> None:
+        self.kind = kind
+        self.processed = processed
+
+    def __call__(self, video):
+        assert video.shape == (1, 3, 2, 2)
+        if self.kind == "tensor":
+            return self.processed
+        if self.kind == "tuple":
+            return (self.processed, "auxiliary")
+        return self.processed.numpy()
+
+
+@pytest.mark.parametrize("processor_result", ["tensor", "tuple", "array"])
+def test_torch_hub_preprocess_safely_normalizes_processor_outputs(processor_result):
+    processed = torch.arange(3 * 1 * 2 * 2, dtype=torch.float32).reshape(3, 1, 2, 2)
+    encoder = TorchHubEncoder.__new__(TorchHubEncoder)
+    encoder._frames = 2
+    encoder.device = "cpu"
+    encoder._device_type = "cpu"
+    encoder._hub_processor = _HubProcessor(processor_result, processed)
+    images = [Image.new("RGB", (2, 2)), Image.new("RGB", (2, 2))]
+
+    batch = encoder.preprocess(images)
+
+    assert batch.shape == (2, 3, 1, 2, 2)
+    assert batch.dtype == processed.dtype
+    assert torch.equal(batch[0], processed)
+    assert torch.equal(batch[1], processed)
+
+
+def test_torch_hub_encode_expands_singleton_time_on_device() -> None:
+    class RecordingModel:
+        def __call__(self, batch):
+            self.batch = batch
+            return torch.ones(batch.shape[0], 3, 4)
+
+    batch = torch.arange(2 * 3 * 1 * 2 * 2, dtype=torch.float32).reshape(2, 3, 1, 2, 2)
+    encoder = TorchHubEncoder.__new__(TorchHubEncoder)
+    encoder.device = "cpu"
+    encoder._device_type = "cpu"
+    encoder._input_dtype = torch.float32
+    encoder._frames = 4
+    encoder.model = RecordingModel()
+
+    encoded = encoder.encode_preprocessed(batch)
+
+    expanded = encoder.model.batch
+    assert expanded.shape == (2, 3, 4, 2, 2)
+    assert expanded.stride(2) == 0
+    assert torch.equal(expanded, batch.repeat(1, 1, 4, 1, 1))
+    assert encoded.device.type == "cpu"
+    assert encoded.dtype == torch.float16
+
+
+def _distinct_video(*red_values: int) -> VideoFrames:
+    return VideoFrames(
+        [Image.new("RGB", (2, 2), color=(red, 2, 3)) for red in red_values]
+    )
+
+
+class _PassthroughHFVideoProcessor:
+    model_input_names = ("pixel_values_videos",)
+
+    def __init__(self) -> None:
+        self.videos = None
+
+    def __call__(self, videos, *, return_tensors):
+        self.videos = videos
+        assert return_tensors == "pt"
+        return {"pixel_values_videos": torch.stack(videos)}
+
+
+def test_hf_video_uses_every_sampled_frame_in_order_as_tchw():
+    clip = _distinct_video(3, 17, 41)
+    processor = _PassthroughHFVideoProcessor()
+    output = torch.ones(1, 5, 4, dtype=torch.float16)
+    model = _RecordingVideoModel(output)
+    encoder = HFVideoEncoder.__new__(HFVideoEncoder)
+    encoder._device = torch.device("cpu")
+    encoder._dtype = torch.float32
+    encoder._frames = 3
+    encoder.processor = processor
+    encoder.model = model
+
+    try:
+        encoded = encoder.encode_batch([clip])
+    finally:
+        clip.close()
+
+    received = processor.videos[0]
+    assert received.shape == (3, 3, 2, 2)
+    assert received.dtype == torch.uint8
+    assert torch.equal(
+        received[:, 0, 0, 0],
+        torch.tensor([3, 17, 41], dtype=torch.uint8),
+    )
+    model_video = model.inputs["pixel_values_videos"]
+    assert model_video.shape == (1, 3, 3, 2, 2)
+    assert torch.equal(
+        model_video[0, :, 0, 0, 0],
+        torch.tensor([3, 17, 41], dtype=torch.float32),
+    )
+    assert encoded is output
+
+
+class _RecordingTemporalHubProcessor:
+    def __init__(self) -> None:
+        self.videos = []
+
+    def __call__(self, video):
+        self.videos.append(video.clone())
+        return video.permute(1, 0, 2, 3).to(torch.float32)
+
+
+def test_torch_hub_uses_every_sampled_frame_in_order_as_tchw_and_bcthw():
+    class RecordingModel:
+        def __call__(self, batch):
+            self.batch = batch
+            return torch.ones(batch.shape[0], 3, 4)
+
+    clip = _distinct_video(5, 23, 61)
+    processor = _RecordingTemporalHubProcessor()
+    encoder = TorchHubEncoder.__new__(TorchHubEncoder)
+    encoder.device = "cpu"
+    encoder._device_type = "cpu"
+    encoder._input_dtype = torch.float32
+    encoder._frames = 3
+    encoder._hub_processor = processor
+    encoder.model = RecordingModel()
+
+    try:
+        encoded = encoder.encode_batch([clip])
+    finally:
+        clip.close()
+
+    received = processor.videos[0]
+    assert received.shape == (3, 3, 2, 2)
+    assert received.dtype == torch.uint8
+    assert torch.equal(
+        received[:, 0, 0, 0],
+        torch.tensor([5, 23, 61], dtype=torch.uint8),
+    )
+    assert encoder.model.batch.shape == (1, 3, 3, 2, 2)
+    assert torch.equal(
+        encoder.model.batch[0, 0, :, 0, 0],
+        torch.tensor([5, 23, 61], dtype=torch.float32),
+    )
+    assert encoded.dtype == torch.float16
+
+
+@pytest.mark.parametrize("encoder_kind", ["hf-video", "torch-hub"])
+def test_video_preprocessors_reject_mixed_temporal_sizes(encoder_kind):
+    clip = _distinct_video(7, 19)
+    image = Image.new("RGB", (2, 2))
+    if encoder_kind == "hf-video":
+        encoder = HFVideoEncoder.__new__(HFVideoEncoder)
+        encoder._device = torch.device("cpu")
+        encoder.processor = _PassthroughHFVideoProcessor()
+    else:
+        encoder = TorchHubEncoder.__new__(TorchHubEncoder)
+        encoder._device_type = "cpu"
+        encoder._hub_processor = _RecordingTemporalHubProcessor()
+
+    try:
+        with pytest.raises(ValueError, match="incompatible temporal sizes"):
+            encoder.preprocess([image, clip])
+    finally:
+        image.close()
+        clip.close()
+
+
+def test_hf_vision_rejects_sampled_video_clips():
+    clip = _distinct_video(11, 29)
+    encoder = HFVisionEncoder.__new__(HFVisionEncoder)
+
+    try:
+        with pytest.raises(
+            TypeError,
+            match="HFVisionEncoder accepts still images only.*VideoFrames",
+        ):
+            encoder.encode_batch([clip])
+    finally:
+        clip.close()
+
+
+def test_qwen_patch_buckets_separate_spatial_grids_with_equal_total_patches():
+    patches = torch.arange(72, dtype=torch.float32).reshape(12, 6)
+    grids = torch.tensor([[1, 2, 2], [2, 1, 2], [1, 2, 2]])
+
+    groups = _bucket_patches(patches, grids, torch.device("cpu"))
+
+    assert [
+        (group.attention_seqlen, group.sample_lengths, group.indices)
+        for group in groups
+    ] == [
+        (4, [4, 4], [0, 2]),
+        (2, [4], [1]),
+    ]
+    assert torch.equal(
+        groups[0].pixel_values,
+        torch.cat((patches[:4], patches[8:])),
+    )
+    assert torch.equal(groups[0].grid_thw, grids[[0, 2]])
+    assert torch.equal(groups[1].pixel_values, patches[4:8])
+
+
+def test_qwen_uniform_sdpa_matches_temporal_frame_segments():
+    from transformers.models.qwen3_5.modeling_qwen3_5 import (
+        Qwen3_5VisionAttention,
+    )
+
+    torch.manual_seed(7)
+    config = SimpleNamespace(
+        hidden_size=8,
+        num_heads=2,
+        _attn_implementation="sdpa",
+    )
+    inner = Qwen3_5VisionAttention(config).eval()
+    optimized = _UniformSDPAAttention(inner).eval()
+    hidden = torch.randn(6, 8)
+    cu_seqlens = torch.tensor([0, 3, 6], dtype=torch.int32)
+    position_embeddings = (
+        torch.randn(6, 4).cos(),
+        torch.randn(6, 4).sin(),
+    )
+
+    expected = inner(
+        hidden,
+        cu_seqlens=cu_seqlens,
+        position_embeddings=position_embeddings,
+    )
+    actual = optimized(
+        hidden,
+        cu_seqlens=cu_seqlens,
+        position_embeddings=position_embeddings,
+        uniform_seqlen=3,
+    )
+
+    torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-6)

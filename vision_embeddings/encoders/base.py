@@ -6,7 +6,8 @@ from abc import ABC, abstractmethod
 from typing import Any
 
 import torch
-from PIL import Image
+
+from ..media import MediaInput
 
 
 class BaseEncoder(ABC):
@@ -24,8 +25,8 @@ class BaseEncoder(ABC):
     num_tokens: int
 
     @abstractmethod
-    def encode_batch(self, images: list[Image.Image]) -> torch.Tensor:
-        """Encode a list of PIL images.
+    def encode_batch(self, media: list[MediaInput]) -> torch.Tensor:
+        """Encode a batch of still images or sampled video clips.
 
         Returns
         -------
@@ -34,17 +35,17 @@ class BaseEncoder(ABC):
         """
         ...
 
-    def preprocess(self, images: list[Image.Image]) -> Any:
+    def preprocess(self, media: list[MediaInput]) -> Any:
         """CPU-only preprocessing. Override for CPU-GPU overlap.
 
-        Default returns images unchanged so :meth:`encode_preprocessed`
+        Default returns media unchanged so :meth:`encode_preprocessed`
         falls back to :meth:`encode_batch`.
         """
-        return images
+        return media
 
     def encode_preprocessed(self, preprocessed: Any) -> torch.Tensor:
         """GPU encoding from preprocessed data. Override for CPU-GPU overlap.
 
-        Default treats *preprocessed* as a list of PIL images.
+        Default treats *preprocessed* as a list of media inputs.
         """
         return self.encode_batch(preprocessed)

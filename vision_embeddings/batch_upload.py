@@ -36,7 +36,10 @@ def upload_shard_batched(
     m_path = shard_dir / f"{name}.json"
 
     save_file(tensors, str(t_path))
-    m_path.write_text(json.dumps(metadata))
+    m_path.write_text(
+        json.dumps(metadata, ensure_ascii=False, separators=(",", ":")),
+        encoding="utf-8",
+    )
 
     operations = [
         CommitOperationAdd(
