@@ -234,31 +234,34 @@ python benchmarks/benchmark_models.py \
     --dataset-preset probe-beans \
     --samples 2 --rounds 5 --warmup 2 --no-compile
 
-# Opt-in local-sink process_dataset qualification, using the same real samples
+# Opt-in uninterrupted local-sink process_dataset scorecard
 python benchmarks/benchmark_models.py \
     --encoder dinov2-small \
     --dataset-preset probe-cifar10 \
     --samples 32 --batch-size 32 --pipeline-shard-size 8 \
     --rounds 20 --warmup 5 --no-compile --pipeline-check
+# Add --pipeline-check-mode resume to qualify interruption and resume.
 python -m pytest -q
 ```
 
-`--pipeline-check` requires at least two selected media items and runs after the
-normal encoder measurements inside the same isolated child. It reuses that
-child’s loaded encoder and materialized real
-media, but injects a pinned local stream identity and an HfApi-compatible
-temporary filesystem sink. It first stops at a deterministic successful-output
-boundary, then resumes against the same sink. The scorecard covers real
-`process_dataset` scheduling, preprocessing and encoding, atomic shard pairs,
-safetensors and metadata serialization, ordered `global_idx` values without
-duplicates, manifest totals/cursor, exact saved rows, and staging/workspace
-deletion. It reports only aggregate elapsed seconds, items/s, configured
-batch/shard sizes, per-stage call counts/times, shard count, local commit
-count/time/bytes, counters, and boolean invariants. This is a deterministic
-local-sink end-to-end contract and
-serialization scorecard, **not Hub upload or Hub
-throughput**; it performs no qualification upload and removes the temporary
-sink before the child exits.
+`--pipeline-check` runs after the normal encoder measurements inside the same
+isolated child. Its default `single` mode executes one `max_images=0` pass so
+the stage timings represent the normal overlapped scheduler. It reuses the
+child’s loaded encoder and materialized real media, but injects a pinned local
+stream identity and an HfApi-compatible temporary filesystem sink.
+
+`--pipeline-check-mode resume` requires at least two selected media items. It
+first stops at a deterministic successful-output boundary, then resumes against
+the same sink. Both modes validate real `process_dataset` scheduling,
+preprocessing and encoding, atomic shard pairs, safetensors and metadata
+serialization, ordered `global_idx` values without duplicates, manifest
+totals/cursor, exact saved rows, and staging/workspace deletion. The scorecard
+contains only aggregate elapsed seconds, items/s, configured batch/shard sizes,
+per-stage call counts/times, shard count, local commit count/time/bytes,
+counters, and boolean invariants. This is a deterministic local-sink end-to-end
+contract and serialization scorecard, **not Hub upload or Hub throughput**; it
+performs no qualification upload and removes the temporary sink before the
+child exits.
 
 ## Bounded Real-Media Validation
 

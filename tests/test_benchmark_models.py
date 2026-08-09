@@ -41,6 +41,18 @@ def test_pipeline_check_is_opt_in() -> None:
 
     assert default.pipeline_check is False
     assert enabled.pipeline_check is True
+    assert default.pipeline_check_mode == "single"
+    assert enabled.pipeline_check_mode == "single"
+    resumed = _args(
+        "--encoder",
+        "dinov2-small",
+        "--dataset-preset",
+        "probe-beans",
+        "--pipeline-check",
+        "--pipeline-check-mode",
+        "resume",
+    )
+    assert resumed.pipeline_check_mode == "resume"
 
 
 def test_pipeline_check_requires_two_selected_media_items() -> None:
@@ -49,7 +61,7 @@ def test_pipeline_check_requires_two_selected_media_items() -> None:
             encoder=None,
             media=[object()],
             encoder_config=None,
-            args=types.SimpleNamespace(),
+            args=types.SimpleNamespace(pipeline_check_mode="resume"),
         )
 
 
@@ -309,6 +321,7 @@ def test_pipeline_check_uses_real_pipeline_with_local_sink(
         video_backend="pyav",
         batch_size=2,
         pipeline_shard_size=2,
+        pipeline_check_mode="resume",
     )
     qualification_root = tmp_path / "qualification"
 
@@ -334,6 +347,7 @@ def test_pipeline_check_uses_real_pipeline_with_local_sink(
     )
 
     assert scorecard["contract_status"] == "passed"
+    assert scorecard["mode"] == "resume"
     assert scorecard["shard_count"] == 2
     assert scorecard["serialized_bytes"] > 0
     assert scorecard["local_commit_count"] == 4
@@ -366,6 +380,7 @@ def test_pipeline_check_uses_real_pipeline_with_local_sink(
         "local_commit_bytes",
         "local_commit_count",
         "local_commit_seconds",
+        "mode",
         "items_per_second",
         "next_global_idx",
         "saved_rows",
@@ -385,3 +400,29 @@ def test_pipeline_check_uses_real_pipeline_with_local_sink(
     assert pipeline._encode_preprocessed_safe is original_encode_preprocessed_safe
     assert pipeline.upload_shard_batched is original_upload_shard
     assert pipeline.upload_config_and_readme is original_upload_manifest
+
+    args.pipeline_check_mode = "single"
+    single_scorecard = benchmark._run_pipeline_check(
+        FakeEncoder(),
+        media,
+        encoder_config,
+        args,
+    )
+
+    assert single_scorecard["mode"] == "single"
+    assert single_scorecard["pipeline_runs"] == 1
+    assert single_scorecard["resume_boundary"] is None
+    assert single_scorecard["local_commit_count"] == 3
+    assert "resumed_without_duplicates" not in single_scorecard["invariants"]
+    assert {
+        name: stage["calls"] for name, stage in single_scorecard["stages"].items()
+    } == {
+        "preprocess": 2,
+        "encode": 2,
+        "shard_persist": 2,
+        "manifest_persist": 1,
+    }
+    assert not qualification_root.exists()
+    assert pipeline.HfApi is original_hf_api
+    assert pipeline.load_dataset is original_load_dataset
+    assert pipeline.prepare_media is original_prepare_media

@@ -70,8 +70,14 @@ def _parser() -> argparse.ArgumentParser:
         action="store_true",
         help=(
             "exercise process_dataset against a temporary local sink after "
-            "encoder measurements; requires at least two selected media items"
+            "encoder measurements"
         ),
+    )
+    parser.add_argument(
+        "--pipeline-check-mode",
+        choices=("single", "resume"),
+        default="single",
+        help="single uninterrupted pass or interrupted/resumed qualification",
     )
     parser.add_argument(
         "--pipeline-shard-size",
@@ -502,8 +508,9 @@ def _run_pipeline_check(
     encoder_config: Any,
     args: argparse.Namespace,
 ) -> dict[str, object]:
-    if len(media) < 2:
-        raise ValueError("--pipeline-check requires at least two media items")
+    resume_mode = args.pipeline_check_mode == "resume"
+    if resume_mode and len(media) < 2:
+        raise ValueError("resume pipeline check requires at least two media items")
     from threading import Lock
 
     from PIL import Image
@@ -601,8 +608,8 @@ def _run_pipeline_check(
 
     scorecard: dict[str, object] | None = None
     pipeline_batch_size = args.batch_size or min(32, len(media))
-    resume_boundary = max(1, len(media) // 2)
-    run_limits = (resume_boundary, 0)
+    resume_boundary = max(1, len(media) // 2) if resume_mode else None
+    run_limits = (resume_boundary, 0) if resume_boundary is not None else (0,)
     root = Path(tempfile.mkdtemp(prefix="vision-embeddings-pipeline-check-"))
     try:
         sink = _LocalHfApiSink(root / "sink")
@@ -641,6 +648,7 @@ def _run_pipeline_check(
         scorecard.update(
             {
                 "contract_status": "passed",
+                "mode": args.pipeline_check_mode,
                 "elapsed_seconds": elapsed,
                 "pipeline_runs": len(run_limits),
                 "resume_boundary": resume_boundary,
@@ -671,7 +679,8 @@ def _run_pipeline_check(
     if not isinstance(invariants, dict):
         raise RuntimeError("pipeline check produced invalid invariants")
     invariants["qualification_workspace_deleted"] = True
-    invariants["resumed_without_duplicates"] = True
+    if resume_mode:
+        invariants["resumed_without_duplicates"] = True
     return scorecard
 
 
