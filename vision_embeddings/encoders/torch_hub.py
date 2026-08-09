@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
+import re
+from pathlib import PurePosixPath
 from typing import Any
+from urllib.parse import parse_qs, urlparse
 
 import numpy as np
 import torch
@@ -53,6 +57,18 @@ def _media_to_video(value: MediaInput) -> torch.Tensor:
     raise TypeError(f"Unsupported media input: {type(value).__name__}")
 
 
+def _versioned_checkpoint_name(url: str) -> str:
+    parsed = urlparse(url)
+    versions = parse_qs(parsed.query).get("versionId", [])
+    if parsed.scheme != "https" or len(versions) != 1 or not versions[0]:
+        raise ValueError(
+            "torch_hub checkpoints require an HTTPS URL with one versionId"
+        )
+    path = PurePosixPath(parsed.path)
+    version_digest = hashlib.sha256(versions[0].encode()).hexdigest()[:16]
+    return f"{path.stem}-{version_digest}{path.suffix}"
+
+
 class TorchHubEncoder(BaseEncoder):
     """V-JEPA 2.1 encoder for still images and sampled videos."""
 
@@ -70,6 +86,9 @@ class TorchHubEncoder(BaseEncoder):
         self._frames = config.frames_per_clip
         self._device_type = torch.device(device).type
         self._input_dtype = dtype if self._device_type == "cuda" else torch.float32
+        if not re.fullmatch(r"[^:]+:[0-9a-f]{40}", config.hub_repo):
+            raise ValueError("torch_hub repo must end in an immutable 40-hex commit")
+        checkpoint_name = _versioned_checkpoint_name(config.ckpt_url)
 
         hub_kw: dict[str, Any] = {
             "source": "github",
@@ -86,6 +105,7 @@ class TorchHubEncoder(BaseEncoder):
             config.ckpt_url,
             map_location="cpu",
             weights_only=True,
+            file_name=checkpoint_name,
         )
         enc_sd = _clean_state_dict(state[config.encoder_key])
         msg = model.load_state_dict(enc_sd, strict=False)
@@ -105,11 +125,13 @@ class TorchHubEncoder(BaseEncoder):
         )
 
         eager_model = self.model
+        self._compiled = False
         if compile_model:
             try:
                 logger.info("Compiling model (first batch will be slow)...")
                 self.model = torch.compile(eager_model, dynamic=True)
                 self._warmup(config.resolution)
+                self._compiled = True
             except Exception as exc:
                 logger.warning("torch.compile failed, retrying eager: %s", exc)
                 self.model = eager_model
@@ -197,7 +219,7 @@ class TorchHubEncoder(BaseEncoder):
             enabled=self._device_type == "cuda",
         ):
             hidden = _extract_hidden(self.model(batch))
-        return hidden.to(device="cpu", dtype=torch.float16)
+        return self._finalize_embeddings(hidden, batch.shape[0])
 
     @torch.inference_mode()
     def encode_batch(self, media: list[MediaInput]) -> torch.Tensor:

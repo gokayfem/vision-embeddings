@@ -13,11 +13,17 @@ import argparse
 import ctypes
 import fnmatch
 import hashlib
+import hmac
 import io
 import json
 import os
+import re
+import shutil
+import subprocess
 import sys
+import tempfile
 import time
+import uuid
 from collections.abc import Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -33,11 +39,13 @@ from PIL import Image  # noqa: E402
 
 from vision_embeddings.media import VideoFrames, prepare_media  # noqa: E402
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 SMALL_ENCODED_BYTES_MAX = 1 * 1024 * 1024
 SHORT_VIDEO_SECONDS_MAX = 10.0
 USUAL_ASPECT_RATIO_MIN = 0.5
 USUAL_ASPECT_RATIO_MAX = 2.0
+_CACHE_CHILD_ENV = "VISION_EMBEDDINGS_REAL_MEDIA_CHILD"
+_CACHE_RUN_ID_ENV = "VISION_EMBEDDINGS_REAL_MEDIA_RUN_ID"
 
 IMAGE_SUFFIXES = frozenset(
     {".avif", ".bmp", ".gif", ".jpeg", ".jpg", ".png", ".tif", ".tiff", ".webp"}
@@ -232,6 +240,23 @@ def _local_candidates(directories: Sequence[Path]) -> list[Candidate]:
             )
         )
     return candidates
+
+
+def _local_manifest(candidates: Sequence[Candidate]) -> dict[str, object]:
+    digest = hashlib.sha256()
+    for candidate in candidates:
+        path = Path(candidate.source)
+        digest.update(candidate.source.encode("utf-8"))
+        digest.update(b"\0")
+        with path.open("rb") as source:
+            while chunk := source.read(1024 * 1024):
+                digest.update(chunk)
+        digest.update(b"\n")
+    return {
+        "origin": "local_manifest",
+        "files": len(candidates),
+        "sha256": digest.hexdigest(),
+    }
 
 
 def _hf_candidates(
@@ -711,6 +736,7 @@ def create_parser() -> argparse.ArgumentParser:
         default=True,
         help="explicitly document the invariant that results are never uploaded",
     )
+    parser.add_argument("--_cache-run-id", default="", help=argparse.SUPPRESS)
     return parser
 
 
@@ -725,6 +751,13 @@ def _validate_args(parser: argparse.ArgumentParser, args: argparse.Namespace) ->
         parser.error("--video-revision is required with --video-dataset")
     if args.hf_video_repo and not args.hf_video_revision:
         parser.error("--hf-video-revision is required with --hf-video-repo")
+    revisions = (
+        args.image_revision,
+        args.video_revision,
+        args.hf_video_revision,
+    )
+    if any(value and not re.fullmatch(r"[0-9a-f]{40}", value) for value in revisions):
+        parser.error("remote revisions must be immutable 40-hex commits")
     if (
         not args.local_dir
         and not args.image_dataset
@@ -737,12 +770,16 @@ def _validate_args(parser: argparse.ArgumentParser, args: argparse.Namespace) ->
 
 
 def _settings(args: argparse.Namespace) -> dict[str, object]:
+    remote = bool(args.image_dataset or args.video_dataset or args.hf_video_repo)
     return {
         "max_images": args.max_images,
         "max_videos": args.max_videos,
         "target_frames": args.target_frames,
         "resume": not args.no_resume,
         "upload_enabled": False,
+        "cache_policy": (
+            "isolated-parent-owned-delete-after-run" if remote else "no-remote-cache"
+        ),
         "classification_thresholds": {
             "small_encoded_bytes_max": SMALL_ENCODED_BYTES_MAX,
             "short_video_seconds_max": SHORT_VIDEO_SECONDS_MAX,
@@ -753,25 +790,33 @@ def _settings(args: argparse.Namespace) -> dict[str, object]:
 
 
 def run_validation(args: argparse.Namespace) -> tuple[dict[str, object], int]:
+    settings = _settings(args)
     existing = _load_report(args.output, not args.no_resume)
     if existing is None:
         report: dict[str, object] = {
             "schema_version": SCHEMA_VERSION,
             "created_at": _utc_now(),
             "completed_at": None,
-            "settings": _settings(args),
+            "settings": settings,
+            "cache_deleted": not bool(
+                args.image_dataset or args.video_dataset or args.hf_video_repo
+            ),
             "sources": [],
             "samples": [],
             "summary": {},
         }
     else:
         report = existing
-        report["settings"] = _settings(args)
         report["completed_at"] = None
+        report["cache_deleted"] = False
 
+    local_candidates = _local_candidates(args.local_dir)
     sources: list[dict[str, object]] = [
-        {"origin": "local", "directory": str(path.resolve())} for path in args.local_dir
+        {"origin": "local", "directory": str(path.resolve())}
+        for path in sorted(args.local_dir)
     ]
+    if args.local_dir:
+        sources.append(_local_manifest(local_candidates))
     if args.image_dataset:
         sources.append(
             {
@@ -811,6 +856,12 @@ def run_validation(args: argparse.Namespace) -> tuple[dict[str, object], int]:
                 "selection": "smallest_first",
             }
         )
+    if existing is not None:
+        if report.get("settings") != settings:
+            raise ValueError(f"cannot resume {args.output}: benchmark settings changed")
+        if report.get("sources") != sources:
+            raise ValueError(f"cannot resume {args.output}: source identity changed")
+    report["settings"] = settings
     report["sources"] = sources
 
     samples = report["samples"]
@@ -834,7 +885,7 @@ def run_validation(args: argparse.Namespace) -> tuple[dict[str, object], int]:
         report["summary"] = build_summary(samples, sorted(requested_categories))
         _atomic_write_json(args.output, report)
 
-    for candidate in _local_candidates(args.local_dir):
+    for candidate in local_candidates:
         media_type = candidate.media_type
         requested_categories.add(media_type)
         if selected[media_type] >= caps[media_type]:
@@ -947,10 +998,77 @@ def run_validation(args: argparse.Namespace) -> tuple[dict[str, object], int]:
     return report, 1 if zero_success or summary["successful"] == 0 else 0
 
 
+def _run_in_cache_sandbox(
+    args: argparse.Namespace,
+    argv: Sequence[str],
+) -> int:
+    root = Path(tempfile.mkdtemp(prefix="vision-embeddings-media-lab-"))
+    cache = root / "cache"
+    temporary = root / "temp"
+    temporary.mkdir(parents=True)
+    run_id = uuid.uuid4().hex
+    env = os.environ.copy()
+    env.update(
+        {
+            _CACHE_CHILD_ENV: "1",
+            _CACHE_RUN_ID_ENV: run_id,
+            "HF_HOME": str(cache / "huggingface"),
+            "HF_MODULES_CACHE": str(cache / "huggingface" / "modules"),
+            "HF_HUB_CACHE": str(cache / "huggingface" / "hub"),
+            "HUGGINGFACE_HUB_CACHE": str(cache / "huggingface" / "hub"),
+            "TRANSFORMERS_CACHE": str(cache / "huggingface" / "transformers"),
+            "HF_DATASETS_CACHE": str(cache / "huggingface" / "datasets"),
+            "HF_ASSETS_CACHE": str(cache / "huggingface" / "assets"),
+            "HF_XET_CACHE": str(cache / "huggingface" / "xet"),
+            "HF_HUB_DISABLE_SYMLINKS_WARNING": "1",
+            "TORCH_HOME": str(cache / "torch"),
+            "TORCH_EXTENSIONS_DIR": str(cache / "torch" / "extensions"),
+            "TORCHINDUCTOR_CACHE_DIR": str(cache / "torch" / "inductor"),
+            "TRITON_CACHE_DIR": str(cache / "triton"),
+            "CUDA_CACHE_PATH": str(cache / "cuda"),
+            "XDG_CACHE_HOME": str(cache),
+            "TMP": str(temporary),
+            "TEMP": str(temporary),
+            "TMPDIR": str(temporary),
+        }
+    )
+    try:
+        completed = subprocess.run(
+            [
+                sys.executable,
+                str(Path(__file__).resolve()),
+                *argv,
+                "--_cache-run-id",
+                run_id,
+            ],
+            env=env,
+        )
+    finally:
+        shutil.rmtree(root, ignore_errors=False)
+    if root.exists():
+        raise RuntimeError(f"isolated cache was not deleted: {root}")
+    if args.output.is_file():
+        report = json.loads(args.output.read_text(encoding="utf-8"))
+        report["cache_deleted"] = True
+        _atomic_write_json(args.output, report)
+    print("isolated_cache_deleted=true")
+    return completed.returncode
+
+
 def main(argv: Sequence[str] | None = None) -> int:
+    raw_args = list(argv) if argv is not None else sys.argv[1:]
     parser = create_parser()
-    args = parser.parse_args(argv)
+    args = parser.parse_args(raw_args)
     _validate_args(parser, args)
+    remote = bool(args.image_dataset or args.video_dataset or args.hf_video_repo)
+    child_run_id = os.environ.get(_CACHE_RUN_ID_ENV, "")
+    authenticated_child = (
+        os.environ.get(_CACHE_CHILD_ENV) == "1"
+        and bool(child_run_id)
+        and hmac.compare_digest(args._cache_run_id, child_run_id)
+    )
+    if remote and not authenticated_child:
+        return _run_in_cache_sandbox(args, raw_args)
     report, exit_code = run_validation(args)
     summary = report["summary"]
     print(

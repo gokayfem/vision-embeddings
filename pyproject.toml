@@ -33,9 +33,11 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-vjepa = ["timm", "einops", "opencv-python>=4.8.0"]
+timm = ["timm>=1.0.22,<2"]
+remote = ["timm>=1.0.22,<2", "einops>=0.6.0"]
+vjepa = ["timm>=1.0.22,<2", "einops>=0.6.0", "opencv-python>=4.8.0"]
 nvdec = ["PyNvVideoCodec==2.2.0"]
-all = ["timm", "einops", "opencv-python>=4.8.0"]
+all = ["timm>=1.0.22,<2", "einops>=0.6.0", "opencv-python>=4.8.0"]
 dev = ["pytest>=8.0,<9", "ruff>=0.9,<1"]
 
 [tool.pytest.ini_options]

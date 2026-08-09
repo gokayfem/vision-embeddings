@@ -12,7 +12,7 @@ from PIL import Image
 from torch import nn
 from torch.nn import functional as F
 
-from ..config import EncoderConfig
+from ..config import EncoderConfig, _is_immutable_revision
 from ..media import MediaInput, VideoFrames
 from .base import BaseEncoder
 
@@ -175,6 +175,13 @@ class Qwen35Encoder(BaseEncoder):
         dtype: torch.dtype = torch.float16,
         compile_model: bool = False,
     ) -> None:
+        if config.pooling != "mean":
+            raise ValueError("Qwen3.5 encoder requires pooling='mean'")
+        if not _is_immutable_revision(config.revision):
+            raise ValueError(
+                "Qwen3.5 encoders require an immutable 40-hex model revision"
+            )
+
         from transformers import (
             AutoImageProcessor,
             AutoVideoProcessor,
@@ -196,23 +203,27 @@ class Qwen35Encoder(BaseEncoder):
         self._resolution = config.resolution
         self._frames = config.frames_per_clip
         revision = config.revision or None
+        code_revision = config.code_revision or revision
 
         self.image_processor = AutoImageProcessor.from_pretrained(
             config.model_id,
             revision=revision,
             trust_remote_code=config.trust_remote_code,
+            code_revision=code_revision,
             backend="torchvision",
         )
         self.video_processor = AutoVideoProcessor.from_pretrained(
             config.model_id,
             revision=revision,
             trust_remote_code=config.trust_remote_code,
+            code_revision=code_revision,
         )
 
         vision_config = Qwen3_5Config.from_pretrained(
             config.model_id,
             revision=revision,
             trust_remote_code=config.trust_remote_code,
+            code_revision=code_revision,
         ).vision_config
         vision_config._attn_implementation = "sdpa"
         self._num_grid_per_side = int(vision_config.num_position_embeddings**0.5)
@@ -239,6 +250,7 @@ class Qwen35Encoder(BaseEncoder):
                 revision=revision,
                 config=vision_config,
                 trust_remote_code=config.trust_remote_code,
+                code_revision=code_revision,
                 dtype=self._dtype,
                 key_mapping={r"^model\.visual\.": ""},
             )
@@ -249,6 +261,7 @@ class Qwen35Encoder(BaseEncoder):
             block.attn = _UniformSDPAAttention(block.attn)
 
         self.model: nn.Module = eager_model
+        self._compiled = False
         if compile_model:
             try:
                 logger.info("Compiling Qwen3.5 vision tower...")
@@ -258,6 +271,7 @@ class Qwen35Encoder(BaseEncoder):
                     mode="reduce-overhead",
                 )
                 self._warmup()
+                self._compiled = True
             except Exception as exc:
                 logger.warning("torch.compile failed, retrying eager: %s", exc)
                 self.model = eager_model
@@ -383,7 +397,7 @@ class Qwen35Encoder(BaseEncoder):
                     [tokens.mean(dim=0) for tokens in output.split(merged_lengths)]
                 ).unsqueeze(1)
             result[group.indices] = pooled.to(device="cpu", dtype=torch.float16)
-        return result
+        return self._finalize_embeddings(result, batch_size)
 
     @torch.inference_mode()
     def encode_batch(self, media: list[MediaInput]) -> torch.Tensor:

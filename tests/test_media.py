@@ -200,6 +200,127 @@ def test_encoded_video_decodes_from_path_and_memory(
             video.close()
 
 
+def test_hf_dataset_image_uri_downloads_the_pinned_file(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    import huggingface_hub
+
+    path = tmp_path / "image.png"
+    Image.new("RGB", (12, 12), color=(17, 23, 31)).save(path)
+    calls: list[tuple[str, str, str, str]] = []
+
+    def download(repo_id, filename, *, repo_type, revision):
+        calls.append((repo_id, filename, repo_type, revision))
+        return str(path)
+
+    monkeypatch.setattr(huggingface_hub, "hf_hub_download", download)
+    prepared = prepare_media(
+        {
+            "path": (
+                "hf://datasets/owner/images@"
+                "0123456789abcdef0123456789abcdef01234567/files/sample.png"
+            ),
+            "bytes": None,
+        },
+        "image",
+        target_frames=1,
+    )
+
+    assert isinstance(prepared, Image.Image)
+    try:
+        assert prepared.getpixel((0, 0)) == (17, 23, 31)
+        assert calls == [
+            (
+                "owner/images",
+                "files/sample.png",
+                "dataset",
+                "0123456789abcdef0123456789abcdef01234567",
+            )
+        ]
+    finally:
+        prepared.close()
+
+
+def test_hf_dataset_uri_rejects_mutable_revision() -> None:
+    with pytest.raises(
+        media_module.MediaMaterializationError,
+        match="immutable 40-hex",
+    ):
+        media_module._resolve_hf_dataset_uri(
+            "hf://datasets/owner/images@main/files/sample.png"
+        )
+
+
+def test_hf_dataset_video_uri_downloads_the_pinned_file(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    import huggingface_hub
+
+    path = tmp_path / "clip.mp4"
+    _encode_video(path, "mp4", "mpeg4", [20, 80, 140, 200])
+    calls: list[tuple[str, str, str, str]] = []
+
+    def download(repo_id, filename, *, repo_type, revision):
+        calls.append((repo_id, filename, repo_type, revision))
+        return str(path)
+
+    monkeypatch.setattr(huggingface_hub, "hf_hub_download", download)
+    prepared = prepare_media(
+        {
+            "path": (
+                "hf://datasets/owner/videos@"
+                "0123456789abcdef0123456789abcdef01234567/clips/sample.mp4"
+            ),
+            "bytes": None,
+        },
+        "video",
+        target_frames=3,
+    )
+
+    assert isinstance(prepared, VideoFrames)
+    try:
+        assert len(prepared) == 3
+        assert calls == [
+            (
+                "owner/videos",
+                "clips/sample.mp4",
+                "dataset",
+                "0123456789abcdef0123456789abcdef01234567",
+            )
+        ]
+    finally:
+        prepared.close()
+
+
+def test_hf_dataset_video_download_failure_aborts_the_run(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import huggingface_hub
+
+    def fail(*args, **kwargs):
+        raise OSError("network unavailable")
+
+    monkeypatch.setattr(huggingface_hub, "hf_hub_download", fail)
+
+    with pytest.raises(
+        media_module.MediaMaterializationError,
+        match="Could not materialize pinned dataset media",
+    ):
+        prepare_media(
+            {
+                "path": (
+                    "hf://datasets/owner/videos@"
+                    "0123456789abcdef0123456789abcdef01234567/clips/sample.mp4"
+                ),
+                "bytes": None,
+            },
+            "video",
+            target_frames=3,
+        )
+
+
 def test_file_like_video_is_not_closed_or_repositioned(tmp_path):
     path = tmp_path / "clip.mp4"
     data = _encode_video(path, "mp4", "mpeg4", [20, 80, 140, 200])

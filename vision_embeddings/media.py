@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 from collections.abc import Mapping, Sequence
 from io import BytesIO
 from threading import local
@@ -16,6 +17,10 @@ from PIL import Image
 
 logger = logging.getLogger(__name__)
 _nvdec_state = local()
+
+
+class MediaMaterializationError(RuntimeError):
+    """A remote media file could not be materialized locally."""
 
 
 class VideoFrames(Sequence[Image.Image]):
@@ -149,7 +154,7 @@ def _prepare_image(value: Any) -> Image.Image | None:
         owned_source = BytesIO(value)
         source = owned_source
     elif isinstance(value, (str, os.PathLike)):
-        source = os.fspath(value)
+        source = _resolve_hf_dataset_uri(os.fspath(value))
     else:
         return None
 
@@ -248,13 +253,45 @@ def _snapshot_file(value: BinaryIO) -> bytes | None:
                 pass
 
 
+def _resolve_hf_dataset_uri(value: str) -> str:
+    prefix = "hf://datasets/"
+    if not value.startswith(prefix):
+        return value
+    try:
+        owner, repository_and_path = value[len(prefix) :].split("/", 1)
+        repository_revision, filename = repository_and_path.split("/", 1)
+        repository, revision = repository_revision.rsplit("@", 1)
+    except ValueError:
+        return value
+    if not owner or not repository or not revision or not filename:
+        return value
+    if not re.fullmatch(r"[0-9a-f]{40}", revision):
+        raise MediaMaterializationError(
+            "hf:// dataset media requires an immutable 40-hex revision"
+        )
+
+    from huggingface_hub import hf_hub_download
+
+    try:
+        return hf_hub_download(
+            f"{owner}/{repository}",
+            filename,
+            repo_type="dataset",
+            revision=revision,
+        )
+    except Exception as exc:
+        raise MediaMaterializationError(
+            f"Could not materialize pinned dataset media {value!r}"
+        ) from exc
+
+
 def _video_source(value: Any) -> str | bytes | None:
     if isinstance(value, Mapping):
         value = _mapping_value(value)
     if isinstance(value, os.PathLike):
         return os.fspath(value)
     if isinstance(value, str):
-        return value
+        return _resolve_hf_dataset_uri(value)
     if isinstance(value, (bytes, bytearray, memoryview)):
         return bytes(value)
     if hasattr(value, "read"):
@@ -462,9 +499,11 @@ def prepare_media(
 ) -> MediaInput | None:
     """Prepare one image or decode and uniformly sample one video.
 
-    Invalid, missing, corrupt, and zero-frame values return ``None``. Video
-    results contain exactly ``target_frames`` owned RGB frames in uint8 TCHW
-    storage, including repeated nearest frames for short clips.
+    Invalid, missing, corrupt, and zero-frame values return ``None``. A pinned
+    remote dataset URI that cannot be materialized raises
+    :class:`MediaMaterializationError`. Video results contain exactly
+    ``target_frames`` owned RGB frames in uint8 TCHW storage, including repeated
+    nearest frames for short clips.
     """
     if video_backend not in {"pyav", "nvdec"}:
         raise ValueError(f"Unknown video backend: {video_backend}")
@@ -480,6 +519,8 @@ def prepare_media(
                 video_backend,
                 video_device,
             )
+    except MediaMaterializationError:
+        raise
     except Exception:
         return None
     return None

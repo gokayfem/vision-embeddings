@@ -7,7 +7,11 @@ Extract, cache, and upload vision encoder embeddings from VLM training datasets 
 ```bash
 pip install vision-embeddings
 
-# For V-JEPA 2.1 support
+# For timm vision-only checkpoints
+pip install "vision-embeddings[timm]"
+
+# For pinned remote-code encoders and V-JEPA 2.1
+pip install "vision-embeddings[remote]"
 pip install "vision-embeddings[vjepa]"
 
 # Optional NVIDIA NVDEC video path (Windows/Linux NVIDIA GPUs)
@@ -18,19 +22,30 @@ pip install "vision-embeddings[nvdec]"
 
 | Family | Names | Loader |
 | --- | --- | --- |
-| SigLIP2 | `siglip2-so400m-384` | hf_vision |
+| SigLIP2 | `siglip2-base-256`, `siglip2-so400m-384` | timm / hf_vision |
 | SigLIP v1 | `siglip-so400m-384` | hf_vision |
 | CLIP | `clip-vit-l-336` | hf_vision |
-| DINOv2 | `dinov2-base`, `dinov2-large` | hf_vision |
-| DINOv3 | `dinov3-vitb16` | hf_vision |
+| DINOv2 | `dinov2-small`, `dinov2-base`, `dinov2-large` | hf_vision |
+| DINOv3 | `dinov3-vitb16`, `dinov3-convnext-base-224` | timm |
+| AIMv2 | `aimv2-large-224` | hf_vision |
+| EVA02 | `eva02-base-224` | timm |
+| Nomic Embed Vision | `nomic-embed-vision-v1.5` | hf_vision |
+| Jina CLIP | `jina-clip-v2` | hf_vision |
+| RADIO | `c-radio-v4-so400m-512`, `radio-v2.5-l-512` | hf_vision |
 | InternViT | `internvit-300m-448` | hf_vision |
 | V-JEPA 2 | `vjepa2-vitl-256`, `vjepa2-vith-256`, `vjepa2-vitg-256`, `vjepa2-vitg-384` | hf_video |
 | Qwen3.5 | `qwen3.5-0.8b-image-256`, `qwen3.5-0.8b-video-128x64` | qwen35 |
 | V-JEPA 2.1 | `vjepa2.1-vitb-384`, `vjepa2.1-vitl-384`, `vjepa2.1-vitg-384`, `vjepa2.1-vitG-384` | torch_hub |
 
+Checkpoint licenses are independent of this package. Inspect the model card at
+the pinned revision before use; this package's Apache-2.0 license does not grant
+rights to third-party weights.
+
 ## Supported Datasets
 
-57 datasets: The Cauldron (50 subsets), TextVQA, GQA, VQAv2, A-OKVQA, COCO, OK-VQA, Visual Genome.
+67 datasets: The Cauldron (50 subsets), seven VLM training datasets, and ten
+pinned real-media probes spanning natural images, captions, documents, charts,
+pathology, remote sensing, and short/long video.
 
 ## Usage
 
@@ -78,6 +93,7 @@ register_encoder(
         embed_dim=768,
         num_tokens=196,
         resolution=224,
+        revision="<immutable-40-hex-commit>",
     ),
 )
 
@@ -95,6 +111,7 @@ register_dataset(
         hf_id="my-org/my-dataset",
         image_column="image",
         split="train",
+        revision="<immutable-40-hex-commit>",
     ),
 )
 ```
@@ -111,14 +128,16 @@ register_dataset(
         video_column="video",
         media_type="video",
         split="train",
-        revision="<immutable-commit>",
+        revision="<immutable-40-hex-commit>",
     ),
 )
 ```
 
-Built-in models and datasets use immutable revisions. Custom configurations may
-set `revision=` as well. If `trust_remote_code=True`, an immutable `revision` is
-required.
+Built-in models and datasets use immutable revisions (including versioned
+V-JEPA 2.1 checkpoint objects). Every Hugging Face model encoder and every
+dataset passed to `process_dataset` must set a 40-hex `revision=` so weights,
+code, and resume order cannot drift. When trusted model code lives in another
+repository, set its independent 40-hex `code_revision=` too.
 
 ### CLI
 
@@ -180,23 +199,39 @@ shard = load_file("shards/shard_000000.safetensors")
 embeddings = shard["embeddings"]  # [1000, 729, 1152]
 ```
 
-Resume validates the existing repository manifest before appending and resumes
-from the recorded source-media cursor. Use one writer per `repo_id`; concurrent
-writers are not coordinated.
+Resume validates the complete encoder, effective precision, preprocessing
+implementation/library versions, dataset, media-backend, and output contract
+before appending. It reconciles manifest row counts and cursors against every
+remote shard metadata file, then resumes from the recorded source-media cursor.
+`total_images` counts saved embeddings; `next_global_idx` records attempted
+source positions, including invalid media.
+`max_images` caps newly saved embeddings rather than attempted source rows. Use
+one writer per `repo_id`; concurrent writers are not coordinated.
 
 ## Fast Offline Benchmarks
 
 The pipeline benchmark uses synthetic tensors and no downloads, credentials, or
-network. The Qwen benchmark uses only media paths supplied on the command line:
+network. The Qwen benchmark uses only supplied media paths. The generic model
+laboratory streams a tiny revision-pinned real dataset, validates shape/dtype,
+finiteness, and every single-vs-batch output row, and records model/checkpoint
+identity, decode backend, combined preprocessing-plus-encode throughput,
+encode-only throughput, and VRAM without media payloads. Each model-lab run
+executes in a child process whose model, dataset, Hub, assets, Xet,
+dynamic-module, Torch, compiler, CUDA, and temporary caches are deleted and
+verified by the parent.
 
 ```bash
-pip install -e ".[dev]"
+pip install -e ".[all,dev]"
 python benchmarks/benchmark_pipeline.py --rounds 15 --warmup-rounds 3
 python benchmarks/benchmark_qwen.py \
     --image /path/to/image.jpg \
     --video /path/to/video.mp4 \
     --video-backend nvdec \
     --rounds 9 --warmup 3
+python benchmarks/benchmark_models.py \
+    --encoder dinov2-small \
+    --dataset-preset probe-beans \
+    --samples 2 --rounds 5 --warmup 2 --no-compile
 python -m pytest -q
 ```
 
@@ -204,7 +239,8 @@ python -m pytest -q
 
 The real-media runner decodes actual files, streams capped Hugging Face image
 rows, and downloads only the smallest capped set of loose Hub videos. It never
-uploads or substitutes synthetic media.
+uploads or substitutes synthetic media. Remote runs use the same parent-owned,
+delete-and-verify cache sandbox as the model laboratory.
 
 ```bash
 # Local JPEG/PNG/WEBP/GIF/TIFF and MP4/MOV/MKV/AVI/WEBM files
@@ -229,9 +265,10 @@ python benchmarks/validate_real_media.py \
 ## Features
 
 - **Streaming** — no full dataset download needed
-- **Resume-safe** — detects existing shards on HF Hub, picks up where it left off
+- **Resume-safe** — rejects changed encoder, preprocessing, dataset, or backend contracts
+- **Disposable labs** — child-process caches are deleted and verified after every remote run
 - **Colab-friendly** — save-upload-delete pattern keeps local disk clean
-- **Fast** — batched CUDA preprocessing, shape-bucketed SDPA, TF32, and FP16
+- **Fast** — batched CUDA preprocessing, shape-bucketed SDPA, TF32, and FP16/BF16 AMP
 - **Extensible** — `register_encoder()` / `register_dataset()` for custom additions
 - **Real video** — uniform full-duration PyAV sampling with optional NVDEC CUDA tensors
 

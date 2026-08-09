@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
@@ -58,9 +58,40 @@ class _FakeApi:
             for value in values
         ]
 
-    def seed_config(self, *, total_images: int, shard_size: int) -> None:
+    def seed_config(
+        self,
+        *,
+        total_images: int,
+        shard_size: int,
+        media_column: str = "image",
+        next_global_idx: int | None = None,
+    ) -> None:
+        encoder_config = EncoderConfig(
+            model_id="fake/position-encoder",
+            embed_dim=1,
+            num_tokens=1,
+            resolution=12,
+        )
         self.files.add("config.json")
         self.remote_json["config.json"] = {
+            "encoder": "fake/position-encoder",
+            "dataset": "fake/source",
+            "encoder_revision": None,
+            "encoder_config": asdict(encoder_config),
+            "encoder_runtime": pipeline._encoder_runtime_contract(_FakeEncoder()),
+            "dataset_revision": "c" * 40,
+            "subset": None,
+            "split": "train",
+            "media_type": "image",
+            "media_column": media_column,
+            "video_backend": "pyav",
+            "embed_dim": 1,
+            "seq_len": 1,
+            "save_mode": "tokens",
+            "resume_version": 3,
+            "next_global_idx": (
+                total_images if next_global_idx is None else next_global_idx
+            ),
             "total_images": total_images,
             "total_shards": len(
                 [name for name in self.files if name.endswith(".safetensors")]
@@ -160,6 +191,7 @@ def _run(
             image_column="images" if multi_image else "image",
             split="train",
             multi_image=multi_image,
+            revision="c" * 40,
         ),
         encoder_config=EncoderConfig(
             model_id="fake/position-encoder",
@@ -231,15 +263,17 @@ def test_existing_shard_discovery_counts_only_the_contiguous_paired_prefix(
     assert pipeline._resume_state(api, "owner/fake-embeddings") == (
         expected,
         expected,
+        expected,
     )
 
 
-def test_existing_shard_discovery_ignores_an_unpaired_tensor(
+def test_existing_shard_discovery_rejects_an_unpaired_tensor(
     tmp_path: Path,
 ) -> None:
     api = _FakeApi(tmp_path, ["shards/shard_000000.safetensors"])
 
-    assert pipeline._resume_state(api, "owner/fake-embeddings")[0] == 0
+    with pytest.raises(RuntimeError, match="Incomplete shard pair"):
+        pipeline._resume_state(api, "owner/fake-embeddings")
 
 
 def test_discovery_recognizes_a_seven_digit_shard_index(tmp_path: Path) -> None:
@@ -255,12 +289,44 @@ def test_discovery_recognizes_a_seven_digit_shard_index(tmp_path: Path) -> None:
         pipeline._resume_state(api, "owner/fake-embeddings")
 
 
+def test_zero_shard_manifest_still_validates_resume_contract(tmp_path: Path) -> None:
+    api = _FakeApi(tmp_path)
+    api.seed_config(total_images=0, shard_size=2)
+    api.remote_json["config.json"]["encoder"] = "old/model"
+
+    with pytest.raises(RuntimeError, match="Resume contract mismatch.*encoder"):
+        pipeline._resume_state(
+            api,
+            "owner/fake-embeddings",
+            {"encoder": "new/model"},
+        )
+
+
+def test_resume_rejects_manifest_row_count_drift(tmp_path: Path) -> None:
+    api = _FakeApi(tmp_path)
+    api.seed_shard(0, [0, 1])
+    api.seed_config(total_images=3, shard_size=2, next_global_idx=2)
+
+    with pytest.raises(RuntimeError, match="counters disagree"):
+        pipeline._resume_state(api, "owner/fake-embeddings")
+
+
+def test_resume_rejects_non_monotonic_metadata_positions(tmp_path: Path) -> None:
+    api = _FakeApi(tmp_path)
+    api.seed_shard(0, [1, 0])
+    api.seed_config(total_images=2, shard_size=2, next_global_idx=2)
+
+    with pytest.raises(RuntimeError, match="Invalid resume cursor"):
+        pipeline._resume_state(api, "owner/fake-embeddings")
+
+
 def test_contiguous_resume_uploads_only_remaining_data_in_source_order(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     api = _FakeApi(tmp_path)
     api.seed_shard(0, [0, 1])
     api.seed_shard(1, [2, 3])
+    api.seed_config(total_images=4, shard_size=2)
 
     uploaded = _run(
         monkeypatch, tmp_path, api, _single_image_samples(range(7)), shard_size=2
@@ -299,6 +365,7 @@ def test_invalid_source_position_remains_a_hole_when_resuming(
 ) -> None:
     api = _FakeApi(tmp_path)
     api.seed_shard(0, [0])
+    api.seed_config(total_images=1, shard_size=2)
     samples = [
         {"image": _image(10)},
         {"image": _image(11, valid=False)},
@@ -320,7 +387,7 @@ def test_matching_config_cursor_skips_trailing_invalid_source_positions(
 ) -> None:
     api = _FakeApi(tmp_path)
     api.seed_shard(0, [0])
-    api.seed_config(total_images=3, shard_size=3)
+    api.seed_config(total_images=1, shard_size=3, next_global_idx=3)
     samples = [
         {"image": _image(10)},
         {"image": _image(11, valid=False)},
@@ -342,6 +409,33 @@ def test_matching_config_cursor_skips_trailing_invalid_source_positions(
     assert _uploaded_metadata(uploaded) == [
         {"global_idx": 3, "sample_idx": 3, "image_idx": 0}
     ]
+
+
+def test_max_images_counts_successful_outputs_not_invalid_candidates(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    api = _FakeApi(tmp_path)
+    samples = [
+        {"image": _image(10, valid=False)},
+        {"image": _image(11)},
+        {"image": _image(12)},
+    ]
+
+    uploaded = _run(
+        monkeypatch,
+        tmp_path,
+        api,
+        samples,
+        max_images=1,
+    )
+
+    assert _uploaded_values(uploaded) == [11]
+    manifest = json.loads(
+        (tmp_path / "output" / "fake-dataset" / "config.json").read_text()
+    )
+    assert manifest["total_images"] == 1
+    assert manifest["next_global_idx"] == 2
 
 
 def test_partial_final_shard_is_uploaded_with_matching_metadata_order(
@@ -388,6 +482,7 @@ def test_max_images_applies_to_new_images_after_resume(
 ) -> None:
     api = _FakeApi(tmp_path)
     api.seed_shard(0, [0, 1])
+    api.seed_config(total_images=2, shard_size=2)
 
     uploaded = _run(
         monkeypatch,
@@ -432,13 +527,29 @@ def test_resume_rejects_an_incompatible_existing_manifest(tmp_path: Path) -> Non
         )
 
 
+def test_resume_rejects_manifest_without_complete_encoder_contract(
+    tmp_path: Path,
+) -> None:
+    api = _FakeApi(tmp_path)
+    api.seed_shard(0, [0])
+    api.seed_config(total_images=1, shard_size=1)
+    api.remote_json["config.json"]["resume_version"] = 1
+
+    with pytest.raises(RuntimeError, match="predates the complete encoder contract"):
+        pipeline._resume_state(
+            api,
+            "owner/fake-embeddings",
+            {"encoder": "fake/position-encoder"},
+        )
+
+
 def test_resume_rejects_image_video_manifest_mismatch(tmp_path: Path) -> None:
     api = _FakeApi(tmp_path)
     api.seed_shard(0, [0])
     api.seed_config(total_images=1, shard_size=1)
     api.remote_json["config.json"].update(
         {
-            "resume_version": 1,
+            "resume_version": 3,
             "media_type": "video",
             "media_column": "clip",
         }
@@ -467,6 +578,32 @@ def test_final_manifest_persists_image_media_contract(
     )
     assert manifest["media_type"] == "image"
     assert manifest["media_column"] == "image"
+    assert manifest["video_backend"] == "pyav"
+    assert manifest["encoder_config"]["resolution"] == 12
+    assert manifest["encoder_config"]["frames_per_clip"] == 1
+    assert manifest["encoder_runtime"]["implementation"].endswith("._FakeEncoder")
+    assert manifest["encoder_runtime"]["compiled"] is False
+
+
+def test_resume_rejects_encoder_alias_with_different_preprocessing(
+    tmp_path: Path,
+) -> None:
+    api = _FakeApi(tmp_path)
+    api.seed_shard(0, [0])
+    api.seed_config(total_images=1, shard_size=1)
+    api.remote_json["config.json"].update(
+        {
+            "resume_version": 3,
+            "encoder_config": {"resolution": 256, "frames_per_clip": 1},
+        }
+    )
+
+    with pytest.raises(RuntimeError, match="encoder_config"):
+        pipeline._resume_state(
+            api,
+            "owner/fake-embeddings",
+            {"encoder_config": {"resolution": 128, "frames_per_clip": 64}},
+        )
 
 
 def test_resume_after_partial_final_shard_does_not_drop_source_positions(

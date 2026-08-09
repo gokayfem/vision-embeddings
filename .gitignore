@@ -14,3 +14,5 @@ venv/
 *.bin
 .ipynb_checkpoints/
 .DS_Store
+
+benchmarks/results/

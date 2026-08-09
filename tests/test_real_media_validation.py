@@ -198,6 +198,51 @@ def test_local_caps_and_resume_do_not_repeat_samples(
     assert json.loads(output.read_text(encoding="utf-8"))["settings"]["max_images"] == 2
 
 
+def test_resume_rejects_changed_local_source_identity(tmp_path: Path) -> None:
+    image_path = tmp_path / "sample.png"
+    Image.new("RGB", (2, 2), "red").save(image_path)
+    output = tmp_path / "report.json"
+    args = _args("--local-dir", str(tmp_path), "--output", str(output))
+    validation.run_validation(args)
+
+    Image.new("RGB", (3, 2), "blue").save(image_path)
+
+    with pytest.raises(ValueError, match="source identity changed"):
+        validation.run_validation(args)
+
+
+def test_remote_cache_sandbox_deletes_root_after_child_failure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root = tmp_path / "isolated"
+    root.mkdir()
+    args = _args(
+        "--image-dataset",
+        "owner/images",
+        "--image-revision",
+        "a" * 40,
+        "--output",
+        str(tmp_path / "report.json"),
+    )
+
+    monkeypatch.setattr(validation.tempfile, "mkdtemp", lambda **_: str(root))
+
+    def fail_child(command, *, env):
+        assert command[0] == sys.executable
+        assert Path(env["HF_HOME"]).is_relative_to(root)
+        assert Path(env["HF_MODULES_CACHE"]).is_relative_to(root)
+        assert Path(env["HF_DATASETS_CACHE"]).is_relative_to(root)
+        return types.SimpleNamespace(returncode=7)
+
+    monkeypatch.setattr(validation.subprocess, "run", fail_child)
+
+    exit_code = validation._run_in_cache_sandbox(args, ["--help"])
+
+    assert exit_code == 7
+    assert not root.exists()
+
+
 def test_corrupt_file_is_reported_and_requested_category_fails(
     tmp_path: Path, monkeypatch
 ) -> None:
@@ -376,3 +421,74 @@ def test_hugging_face_sources_require_immutable_revisions(
 
     assert exc_info.value.code == 2
     assert getattr(args, revision_flag.removeprefix("--").replace("-", "_")) is None
+
+
+@pytest.mark.parametrize(
+    ("source_flag", "revision_flag"),
+    [
+        ("--image-dataset", "--image-revision"),
+        ("--video-dataset", "--video-revision"),
+        ("--hf-video-repo", "--hf-video-revision"),
+    ],
+)
+def test_hugging_face_sources_reject_mutable_revisions(
+    source_flag: str,
+    revision_flag: str,
+) -> None:
+    parser = validation.create_parser()
+    args = parser.parse_args([source_flag, "owner/media", revision_flag, "main"])
+
+    with pytest.raises(SystemExit) as exc_info:
+        validation._validate_args(parser, args)
+
+    assert exc_info.value.code == 2
+
+
+def test_local_manifest_hashes_content_not_only_file_metadata(tmp_path: Path) -> None:
+    path = tmp_path / "same.png"
+    path.write_bytes(b"first")
+    candidate = validation.Candidate(
+        sample_id="local:image:same",
+        origin="local",
+        media_type="image",
+        source=path.as_posix(),
+        value=path,
+    )
+    timestamp = 1_700_000_000_000_000_000
+    path.touch()
+    import os
+
+    os.utime(path, ns=(timestamp, timestamp))
+    first = validation._local_manifest([candidate])
+
+    path.write_bytes(b"other")
+    os.utime(path, ns=(timestamp, timestamp))
+    second = validation._local_manifest([candidate])
+
+    assert path.stat().st_size == 5
+    assert first["sha256"] != second["sha256"]
+
+
+def test_bare_child_environment_marker_cannot_bypass_sandbox(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[list[str]] = []
+    monkeypatch.setenv(validation._CACHE_CHILD_ENV, "1")
+    monkeypatch.delenv(validation._CACHE_RUN_ID_ENV, raising=False)
+    monkeypatch.setattr(
+        validation,
+        "_run_in_cache_sandbox",
+        lambda args, argv: calls.append(list(argv)) or 7,
+    )
+
+    result = validation.main(
+        [
+            "--image-dataset",
+            "owner/images",
+            "--image-revision",
+            "a" * 40,
+        ]
+    )
+
+    assert result == 7
+    assert calls

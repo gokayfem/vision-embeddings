@@ -74,43 +74,50 @@ def find_optimal_batch_size(
     else:
         dummy = image
 
-    # Grow from cheap probes until the first failure, then search only the
-    # resulting bracket. This avoids starting with an unnecessarily large
-    # allocation while retaining logarithmic convergence.
-    probe = _MIN_BATCH
-    best = _MIN_BATCH
-    first_failure: int | None = None
+    try:
+        # Grow from cheap probes until the first failure, then search only the
+        # resulting bracket. This avoids starting with an unnecessarily large
+        # allocation while retaining logarithmic convergence.
+        probe = _MIN_BATCH
+        best = _MIN_BATCH
+        first_failure: int | None = None
 
-    while probe <= max_batch:
-        if not _try_batch(encoder, dummy, probe):
-            first_failure = probe
-            break
-        best = probe
-        if probe == max_batch:
-            break
-        probe = min(max_batch, probe * 2)
+        while probe <= max_batch:
+            if not _try_batch(encoder, dummy, probe):
+                first_failure = probe
+                break
+            best = probe
+            if probe == max_batch:
+                break
+            probe = min(max_batch, probe * 2)
 
-    if first_failure is not None and first_failure > _MIN_BATCH:
-        lo, hi = best + 1, first_failure - 1
-        while lo <= hi:
-            mid = (lo + hi) // 2
-            if _try_batch(encoder, dummy, mid):
-                best = mid
-                lo = mid + 1
-            else:
-                hi = mid - 1
-    # Scale down from the observed maximum to reserve runtime headroom.
-    safe = max(1, int(best * normalized_headroom))
-    logger.info(
-        "Auto batch size: probed max=%d, with %.0f%% headroom -> %d",
-        best,
-        normalized_headroom * 100,
-        safe,
-    )
-    close = getattr(dummy, "close", None)
-    if close is not None:
-        close()
-    return safe
+        if first_failure == _MIN_BATCH:
+            raise torch.cuda.OutOfMemoryError(
+                "Encoder cannot fit a batch of one item on the selected device"
+            )
+
+        if first_failure is not None and first_failure > _MIN_BATCH:
+            lo, hi = best + 1, first_failure - 1
+            while lo <= hi:
+                mid = (lo + hi) // 2
+                if _try_batch(encoder, dummy, mid):
+                    best = mid
+                    lo = mid + 1
+                else:
+                    hi = mid - 1
+        # Scale down from the observed maximum to reserve runtime headroom.
+        safe = max(1, int(best * normalized_headroom))
+        logger.info(
+            "Auto batch size: probed max=%d, with %.0f%% headroom -> %d",
+            best,
+            normalized_headroom * 100,
+            safe,
+        )
+        return safe
+    finally:
+        close = getattr(dummy, "close", None)
+        if close is not None:
+            close()
 
 
 def _try_batch(encoder: BaseEncoder, dummy: MediaInput, size: int) -> bool:
@@ -124,7 +131,7 @@ def _try_batch(encoder: BaseEncoder, dummy: MediaInput, size: int) -> bool:
         batch = [dummy] * size
         output = encoder.encode_batch(batch)
         torch.cuda.synchronize()
-    except (torch.cuda.OutOfMemoryError, RuntimeError):
+    except torch.cuda.OutOfMemoryError:
         failed = True
     finally:
         # Drop probe-owned storage before cleaning the allocator so the next

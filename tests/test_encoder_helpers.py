@@ -7,26 +7,168 @@ import pytest
 import torch
 from PIL import Image
 
+from vision_embeddings.config import EncoderConfig
+from vision_embeddings.encoders.base import BaseEncoder
 from vision_embeddings.encoders.hf_video import (
     HFVideoEncoder,
 )
 from vision_embeddings.encoders.hf_video import (
     _image_to_video as hf_image_to_video,
 )
-from vision_embeddings.encoders.hf_vision import HFVisionEncoder
+from vision_embeddings.encoders.hf_vision import (
+    HFVisionEncoder,
+    _extract_vision_output,
+    _load_auto_config,
+    _load_custom_model_manual,
+)
 from vision_embeddings.encoders.qwen35 import (
+    Qwen35Encoder,
     _bucket_patches,
     _UniformSDPAAttention,
 )
+from vision_embeddings.encoders.timm_vision import TimmVisionEncoder
 from vision_embeddings.encoders.torch_hub import (
     TorchHubEncoder,
     _clean_state_dict,
     _extract_hidden,
+    _versioned_checkpoint_name,
 )
 from vision_embeddings.encoders.torch_hub import (
     _image_to_video as hub_image_to_video,
 )
 from vision_embeddings.media import VideoFrames
+
+
+def test_torch_hub_checkpoint_cache_is_namespaced_by_immutable_version() -> None:
+    first = _versioned_checkpoint_name(
+        "https://models.example/encoder.pt?versionId=immutable-a"
+    )
+    second = _versioned_checkpoint_name(
+        "https://models.example/encoder.pt?versionId=immutable-b"
+    )
+
+    assert first.endswith(".pt")
+    assert first != second
+    with pytest.raises(ValueError, match="versionId"):
+        _versioned_checkpoint_name("https://models.example/encoder.pt")
+
+
+def test_final_embedding_contract_rejects_non_finite_values() -> None:
+    encoder = SimpleNamespace(num_tokens=1, embed_dim=2)
+    output = torch.tensor([[[1.0, float("nan")]]])
+
+    with pytest.raises(ValueError, match="non-finite"):
+        BaseEncoder._finalize_embeddings(encoder, output, batch_size=1)
+
+
+def test_timm_preprocess_fills_the_final_batch_layout_directly() -> None:
+    encoder = TimmVisionEncoder.__new__(TimmVisionEncoder)
+    encoder._device = torch.device("cpu")
+    encoder.transform = lambda image: torch.full(
+        (3, 2, 2),
+        float(image.getpixel((0, 0))[0]),
+    )
+    images = [Image.new("RGB", (2, 2), color=(value, 0, 0)) for value in (3, 7)]
+
+    try:
+        batch = encoder.preprocess(images)
+    finally:
+        for image in images:
+            image.close()
+
+    assert batch.shape == (2, 3, 2, 2)
+    assert batch.is_contiguous(memory_format=torch.channels_last)
+    assert torch.equal(batch[:, 0, 0, 0], torch.tensor([3.0, 7.0]))
+
+
+def test_qwen_encoder_rejects_incompatible_pooling_before_loading() -> None:
+    with pytest.raises(ValueError, match="pooling='mean'"):
+        Qwen35Encoder(SimpleNamespace(pooling="none"), device="cpu")
+
+
+def test_qwen_encoder_requires_a_pinned_model_revision() -> None:
+    config = EncoderConfig(
+        model_id="owner/qwen",
+        embed_dim=4,
+        num_tokens=1,
+        resolution=16,
+        loader="qwen35",
+        pooling="mean",
+    )
+
+    with pytest.raises(ValueError, match="immutable 40-hex"):
+        Qwen35Encoder(config, device="cpu")
+
+
+def test_torch_hub_encoder_requires_a_pinned_code_revision() -> None:
+    config = SimpleNamespace(
+        model_id="owner/model",
+        embed_dim=4,
+        num_tokens=1,
+        resolution=16,
+        frames_per_clip=1,
+        hub_repo="owner/repo:main",
+        hub_name="model",
+        ckpt_url=(
+            "https://example.test/model.pt"
+            "?versionId=0123456789abcdef0123456789abcdef01234567"
+        ),
+    )
+
+    with pytest.raises(ValueError, match="immutable 40-hex"):
+        TorchHubEncoder(config, device="cpu")
+
+
+def test_timm_lazy_compile_failure_restores_eager_forward(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import huggingface_hub
+    import timm
+    import timm.data
+
+    class Model:
+        def to(self, *args, **kwargs):
+            return self
+
+        def eval(self):
+            return self
+
+        def forward_features(self, batch: torch.Tensor) -> torch.Tensor:
+            return torch.zeros((batch.shape[0], 1, 4), dtype=torch.float32)
+
+    model = Model()
+    monkeypatch.setattr(huggingface_hub, "hf_hub_download", lambda *a, **k: "model")
+    monkeypatch.setattr(timm, "create_model", lambda *a, **k: model)
+    monkeypatch.setattr(timm.data, "resolve_model_data_config", lambda model: {})
+    monkeypatch.setattr(
+        timm.data,
+        "create_transform",
+        lambda **kwargs: lambda image: torch.zeros((3, 4, 4)),
+    )
+
+    def compile_forward(eager, *, dynamic):
+        assert dynamic is True
+
+        def fail(batch):
+            raise RuntimeError("synthetic lazy compile failure")
+
+        return fail
+
+    monkeypatch.setattr(torch, "compile", compile_forward)
+    config = EncoderConfig(
+        model_id="owner/timm",
+        embed_dim=4,
+        num_tokens=1,
+        resolution=4,
+        loader="timm",
+        hub_name="fake_model",
+        revision="a" * 40,
+    )
+
+    encoder = TimmVisionEncoder(config, device="cpu", compile_model=True)
+
+    assert encoder._compiled is False
+    assert encoder._forward == model.forward_features
 
 
 def test_hf_image_to_video_broadcasts_frames_without_copying():
@@ -187,6 +329,122 @@ def test_hf_vision_encode_guarantees_cpu_float16_output(output_dtype):
     assert (encoded is output) is (output_dtype == torch.float16)
 
 
+@pytest.mark.parametrize("pooling", ["cls", "mean"])
+def test_hf_vision_output_pooling_normalizes_in_float32(pooling: str) -> None:
+    hidden = torch.arange(2 * 3 * 4, dtype=torch.float16).reshape(2, 3, 4) + 1
+
+    actual = _extract_vision_output(
+        {"last_hidden_state": hidden},
+        "last_hidden_state",
+        pooling=pooling,
+        normalize=True,
+    )
+    selected = hidden[:, :1] if pooling == "cls" else hidden.mean(dim=1, keepdim=True)
+    expected = torch.nn.functional.normalize(selected.float(), dim=-1)
+
+    assert actual.dtype == torch.float32
+    torch.testing.assert_close(actual, expected)
+
+
+def test_hf_vision_output_rejects_unknown_pooling() -> None:
+    with pytest.raises(ValueError, match="Unknown vision pooling mode"):
+        _extract_vision_output(
+            torch.ones(1, 2, 3),
+            "last_hidden_state",
+            pooling="invalid",
+            normalize=False,
+        )
+
+
+def test_remote_config_loader_repairs_integral_n_inner(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import transformers
+    from transformers import dynamic_module_utils
+
+    captured: dict[str, object] = {}
+
+    class Config:
+        @classmethod
+        def from_dict(cls, values):
+            captured.update(values)
+            return SimpleNamespace(name_or_path=None)
+
+    monkeypatch.setattr(
+        transformers.PreTrainedConfig,
+        "get_config_dict",
+        lambda *args, **kwargs: (
+            {
+                "auto_map": {
+                    "AutoConfig": "owner/config-code--configuration.CustomConfig"
+                },
+                "n_inner": 2048.0,
+            },
+            {},
+        ),
+    )
+    monkeypatch.setattr(
+        dynamic_module_utils,
+        "get_class_from_dynamic_module",
+        lambda *args, **kwargs: Config,
+    )
+
+    config = _load_auto_config(
+        "owner/model",
+        "a" * 40,
+        trust_remote_code=True,
+        code_revision="b" * 40,
+    )
+
+    assert captured["n_inner"] == 2048
+    assert isinstance(captured["n_inner"], int)
+    assert config.name_or_path == "owner/model"
+
+
+def test_manual_custom_loader_pins_dynamic_model_code(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import huggingface_hub
+    import safetensors.torch
+    import transformers
+
+    captured: dict[str, object] = {}
+
+    class Model:
+        def load_state_dict(self, state_dict, *, strict):
+            assert state_dict == {}
+            assert strict is False
+            return SimpleNamespace(missing_keys=[], unexpected_keys=[])
+
+        def to(self, *, dtype):
+            assert dtype is torch.float16
+            return self
+
+    def from_config(config, **kwargs):
+        captured.update(kwargs)
+        return Model()
+
+    monkeypatch.setattr(transformers.AutoModel, "from_config", from_config)
+    monkeypatch.setattr(
+        huggingface_hub,
+        "hf_hub_download",
+        lambda *args, **kwargs: "model.safetensors",
+    )
+    monkeypatch.setattr(safetensors.torch, "load_file", lambda path: {})
+
+    model = _load_custom_model_manual(
+        "owner/model",
+        torch.float16,
+        "a" * 40,
+        trust_remote_code=True,
+        code_revision="b" * 40,
+        config=SimpleNamespace(),
+    )
+
+    assert isinstance(model, Model)
+    assert captured["code_revision"] == "b" * 40
+
+
 class _RecordingVideoProcessor:
     model_input_names = ("pixel_values_videos",)
 
@@ -198,6 +456,48 @@ class _RecordingVideoProcessor:
         self.videos = videos
         assert return_tensors == "pt"
         return self.result
+
+
+def test_hf_video_loader_forwards_independent_code_revision(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import transformers
+
+    captured: list[dict[str, object]] = []
+
+    class Model:
+        def to(self, device):
+            return self
+
+        def eval(self):
+            return self
+
+    monkeypatch.setattr(
+        transformers.AutoVideoProcessor,
+        "from_pretrained",
+        lambda *args, **kwargs: captured.append(kwargs) or SimpleNamespace(),
+    )
+    monkeypatch.setattr(
+        transformers.AutoModel,
+        "from_pretrained",
+        lambda *args, **kwargs: captured.append(kwargs) or Model(),
+    )
+    monkeypatch.setattr(HFVideoEncoder, "_warmup", lambda *args: None)
+    config = EncoderConfig(
+        model_id="owner/video-model",
+        embed_dim=4,
+        num_tokens=5,
+        resolution=16,
+        loader="hf_video",
+        revision="a" * 40,
+        trust_remote_code=True,
+        code_revision="b" * 40,
+    )
+
+    HFVideoEncoder(config, device="cpu", compile_model=False)
+
+    assert len(captured) == 2
+    assert all(call["code_revision"] == "b" * 40 for call in captured)
 
 
 def test_hf_video_preprocess_keeps_safe_cpu_processor_outputs():

@@ -59,9 +59,8 @@ def test_search_finds_inclusive_boundaries_without_cuda(
     assert events.count("reset_peak_memory_stats") == 1
 
 
-@pytest.mark.parametrize("failure_type", [torch.cuda.OutOfMemoryError, RuntimeError])
-def test_probe_failures_reduce_the_observable_batch_limit(
-    monkeypatch: pytest.MonkeyPatch, failure_type: type[RuntimeError]
+def test_oom_probe_failures_reduce_the_observable_batch_limit(
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _fake_cuda(monkeypatch)
     attempted: list[int] = []
@@ -70,7 +69,7 @@ def test_probe_failures_reduce_the_observable_batch_limit(
         size = len(batch)
         attempted.append(size)
         if size > 6:
-            raise failure_type("synthetic failure")
+            raise torch.cuda.OutOfMemoryError("synthetic failure")
         return _ProbeOutput()
 
     result = auto_batch.find_optimal_batch_size(
@@ -83,6 +82,22 @@ def test_probe_failures_reduce_the_observable_batch_limit(
     assert result == 6
     assert any(size > 6 for size in attempted)
     assert 6 in attempted
+
+
+def test_batch_one_oom_is_not_reported_as_a_valid_size(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _fake_cuda(monkeypatch)
+
+    def encode_batch(batch: list[object]) -> None:
+        raise torch.cuda.OutOfMemoryError("synthetic OOM")
+
+    with pytest.raises(torch.cuda.OutOfMemoryError, match="batch of one"):
+        auto_batch.find_optimal_batch_size(
+            SimpleNamespace(encode_batch=encode_batch),
+            resolution=2,
+            max_batch=8,
+        )
 
 
 @pytest.mark.parametrize(
@@ -157,11 +172,30 @@ def test_failed_probe_cleans_cache_without_synchronizing(
     events = _fake_cuda(monkeypatch)
 
     def encode_batch(batch: list[object]) -> None:
-        raise RuntimeError("synthetic failure")
+        raise torch.cuda.OutOfMemoryError("synthetic OOM")
 
     assert not auto_batch._try_batch(
         SimpleNamespace(encode_batch=encode_batch), object(), 3
     )
+    assert "synchronize" not in events
+    assert events.count("empty_cache") >= 2
+
+
+def test_non_oom_probe_failure_propagates(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    events = _fake_cuda(monkeypatch)
+
+    def encode_batch(batch: list[object]) -> None:
+        raise RuntimeError("model contract failure")
+
+    with pytest.raises(RuntimeError, match="model contract"):
+        auto_batch._try_batch(
+            SimpleNamespace(encode_batch=encode_batch),
+            object(),
+            3,
+        )
+
     assert "synchronize" not in events
     assert events.count("empty_cache") >= 2
 

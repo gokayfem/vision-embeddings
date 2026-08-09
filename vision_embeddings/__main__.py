@@ -37,12 +37,17 @@ def main() -> None:
         help="Images per batch (0 = auto-detect max that fits VRAM)",
     )
     parser.add_argument("--shard-size", type=int, default=1000)
-    parser.add_argument("--max-images", type=int, default=0)
+    parser.add_argument(
+        "--max-images",
+        type=int,
+        default=0,
+        help="Maximum new embeddings to save per dataset (0 = unlimited)",
+    )
     parser.add_argument(
         "--workers",
         type=int,
         default=4,
-        help="Parallel image preparation workers (default: 4)",
+        help="Parallel media preparation workers (default: 4)",
     )
     parser.add_argument(
         "--save-mode",

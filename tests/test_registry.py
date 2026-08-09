@@ -13,6 +13,7 @@ from vision_embeddings import (
     EncoderConfig,
     HFVideoEncoder,
     HFVisionEncoder,
+    Qwen35Encoder,
     TorchHubEncoder,
     create_encoder,
     get_dataset,
@@ -41,14 +42,23 @@ def restore_registries() -> None:
 def test_lists_all_builtin_encoders_in_sorted_order() -> None:
     assert list_encoders() == sorted(
         [
+            "aimv2-large-224",
+            "c-radio-v4-so400m-512",
             "clip-vit-l-336",
             "dinov2-base",
             "dinov2-large",
+            "dinov2-small",
             "dinov3-vitb16",
+            "dinov3-convnext-base-224",
             "internvit-300m-448",
+            "eva02-base-224",
+            "jina-clip-v2",
+            "nomic-embed-vision-v1.5",
             "qwen3.5-0.8b-image-256",
             "qwen3.5-0.8b-video-128x64",
+            "radio-v2.5-l-512",
             "siglip-so400m-384",
+            "siglip2-base-256",
             "siglip2-so400m-384",
             "vjepa2-vitg-256",
             "vjepa2-vitg-384",
@@ -90,12 +100,52 @@ def test_dinov2_configs_match_checkpoint_processor_shape(name: str) -> None:
     assert config.num_tokens == (config.resolution // 14) ** 2 + 1
 
 
+@pytest.mark.parametrize(
+    "name",
+    ["qwen3.5-0.8b-image-256", "qwen3.5-0.8b-video-128x64"],
+)
+def test_qwen_configs_record_mean_pooling(name: str) -> None:
+    assert get_encoder_config(name).pooling == "mean"
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "vjepa2.1-vitb-384",
+        "vjepa2.1-vitl-384",
+        "vjepa2.1-vitg-384",
+        "vjepa2.1-vitG-384",
+    ],
+)
+def test_vjepa21_configs_pin_code_and_checkpoint_objects(name: str) -> None:
+    config = get_encoder_config(name)
+
+    assert len(config.hub_repo.rsplit(":", 1)[-1]) == 40
+    assert "?versionId=" in config.ckpt_url
+
+
+def test_top_level_api_exports_qwen_encoder() -> None:
+    from vision_embeddings.encoders import Qwen35Encoder as PackageQwen35Encoder
+
+    assert Qwen35Encoder is PackageQwen35Encoder
+
+
 def test_lists_all_builtin_datasets_in_sorted_order() -> None:
     standalone = {
         "a_okvqa",
         "coco",
         "gqa",
         "okvqa",
+        "probe-beans",
+        "probe-chartqa",
+        "probe-cifar10",
+        "probe-coco-caption2017",
+        "probe-egolife-video",
+        "probe-eurosat-rgb",
+        "probe-funsd",
+        "probe-long-video",
+        "probe-path-vqa",
+        "probe-short-video",
         "textvqa",
         "visual_genome",
         "vqav2",
@@ -188,6 +238,28 @@ def test_dataset_config_validates_video_media_contract() -> None:
             split="train",
             media_type="video",
         )
+
+
+def test_encoder_config_rejects_unsafe_or_impossible_contracts() -> None:
+    base = {
+        "model_id": "owner/model",
+        "embed_dim": 8,
+        "num_tokens": 4,
+        "resolution": 32,
+    }
+
+    with pytest.raises(ValueError, match="positive"):
+        EncoderConfig(**{**base, "num_tokens": 0})
+    with pytest.raises(ValueError, match="pooling"):
+        EncoderConfig(**base, pooling="pooler")
+    with pytest.raises(ValueError, match="immutable 40-hex"):
+        EncoderConfig(**base, trust_remote_code=True, revision="main")
+    with pytest.raises(ValueError, match="model revisions"):
+        EncoderConfig(**base, revision="main")
+    with pytest.raises(ValueError, match="model revisions"):
+        EncoderConfig(**base, code_revision="main")
+    with pytest.raises(ValueError, match="model_dtype"):
+        EncoderConfig(**base, model_dtype="float64")
 
 
 @pytest.mark.parametrize(

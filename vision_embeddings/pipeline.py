@@ -15,6 +15,9 @@ import re
 import time
 from collections import deque
 from concurrent.futures import Future, ThreadPoolExecutor
+from dataclasses import asdict, replace
+from importlib.metadata import PackageNotFoundError
+from importlib.metadata import version as package_version
 from pathlib import Path
 from threading import Lock
 
@@ -167,16 +170,93 @@ def _prepare_media_parallel(
 def _extract_images(
     sample: dict,
     config: DatasetConfig,
-) -> list[Image.Image | None]:
+) -> list[object]:
+    if config.image_column not in sample:
+        raise KeyError(f"Dataset row is missing image column {config.image_column!r}")
+    value = sample[config.image_column]
     if config.multi_image:
-        return list(sample.get(config.image_column) or [])
-    return [sample.get(config.image_column)]
+        if not isinstance(value, (list, tuple)):
+            raise TypeError(
+                f"Dataset column {config.image_column!r} must contain an image list"
+            )
+        return list(value)
+    if isinstance(value, (list, tuple)):
+        raise TypeError(
+            f"Dataset column {config.image_column!r} must contain one image"
+        )
+    return [value]
 
 
 def _extract_media(sample: dict, config: DatasetConfig) -> list[object]:
     if config.media_type == "video":
-        return [sample.get(config.video_column)]
+        if config.video_column not in sample:
+            raise KeyError(
+                f"Dataset row is missing video column {config.video_column!r}"
+            )
+        value = sample[config.video_column]
+        if isinstance(value, (list, tuple)):
+            raise TypeError(
+                f"Dataset column {config.video_column!r} must contain one video"
+            )
+        return [value]
     return _extract_images(sample, config)
+
+
+def _configure_dataset_stream(ds: object, config: DatasetConfig) -> object:
+    """Select only the media column and defer typed media decoding to workers."""
+    features = getattr(ds, "features", None)
+    if features is None:
+        return ds
+    column = (
+        config.video_column if config.media_type == "video" else config.image_column
+    )
+    if column not in features:
+        raise KeyError(f"Dataset schema is missing media column {column!r}")
+
+    from datasets import Image as DatasetImage
+    from datasets import Value as DatasetValue
+
+    feature = features[column]
+    lazy_feature = None
+
+    def supported_value(value: object) -> bool:
+        return isinstance(value, DatasetValue) and value.dtype in {
+            "string",
+            "large_string",
+            "binary",
+            "large_binary",
+        }
+
+    if config.media_type == "image":
+        if config.multi_image:
+            nested = getattr(feature, "feature", None)
+            if isinstance(nested, DatasetImage):
+                lazy_feature = replace(feature, feature=replace(nested, decode=False))
+            elif not supported_value(nested):
+                raise TypeError(
+                    f"Dataset column {column!r} must be a sequence of images, "
+                    "paths, or encoded bytes"
+                )
+        elif isinstance(feature, DatasetImage):
+            lazy_feature = replace(feature, decode=False)
+        elif not supported_value(feature):
+            raise TypeError(
+                f"Dataset column {column!r} must contain images, paths, or encoded bytes"
+            )
+    else:
+        try:
+            from datasets import Video as DatasetVideo
+        except ImportError:
+            DatasetVideo = None
+        if DatasetVideo is not None and isinstance(feature, DatasetVideo):
+            lazy_feature = replace(feature, decode=False)
+
+    selected = ds.select_columns([column])
+    return (
+        selected.cast_column(column, lazy_feature)
+        if lazy_feature is not None
+        else selected
+    )
 
 
 def _preprocess_safe(
@@ -208,12 +288,19 @@ def _encode_preprocessed_safe(
                 exc,
             )
     embs, metas = [], []
+    failures: list[tuple[dict, Exception]] = []
     for item, meta in zip(media, metadata):
         try:
             embs.append(encoder.encode_batch([item]))
             metas.append(meta)
-        except Exception:
-            continue
+        except Exception as exc:
+            failures.append((meta, exc))
+    if failures:
+        failed_meta, exc = failures[0]
+        raise RuntimeError(
+            f"Encoder failed for {len(failures)} media item(s); "
+            f"first position={failed_meta}"
+        ) from exc
     if embs:
         return torch.cat(embs, dim=0), metas
     return None, []
@@ -232,23 +319,84 @@ def _encode_safe(
             "Batch failed (%d items): %s — per-item fallback", len(media), exc
         )
         embs, metas = [], []
+        failures: list[tuple[dict, Exception]] = []
         for item, meta in zip(media, metadata):
             try:
                 embs.append(encoder.encode_batch([item]))
                 metas.append(meta)
-            except Exception:
-                continue
+            except Exception as item_exc:
+                failures.append((meta, item_exc))
+        if failures:
+            failed_meta, item_exc = failures[0]
+            raise RuntimeError(
+                f"Encoder failed for {len(failures)} media item(s); "
+                f"first position={failed_meta}"
+            ) from item_exc
         if embs:
             return torch.cat(embs, dim=0), metas
         return None, []
+
+
+def _encoder_runtime_contract(encoder: BaseEncoder) -> dict[str, object]:
+    contract: dict[str, object] = {
+        "implementation": (f"{type(encoder).__module__}.{type(encoder).__qualname__}"),
+    }
+    precision: dict[str, str] = {}
+    for name in ("dtype", "_dtype", "_input_dtype", "_model_dtype"):
+        value = getattr(encoder, name, None)
+        if isinstance(value, torch.dtype):
+            precision[name.removeprefix("_")] = str(value)
+    contract["compiled"] = bool(getattr(encoder, "_compiled", False))
+    if precision:
+        contract["precision"] = precision
+    libraries: dict[str, str] = {"torch": torch.__version__}
+    distributions = [
+        "transformers",
+        "datasets",
+        "torchvision",
+        "Pillow",
+        "timm",
+        "av",
+        "PyNvVideoCodec",
+    ]
+    if getattr(encoder, "_dali", False):
+        distributions.extend(
+            ("nvidia-dali", "nvidia-dali-cuda110", "nvidia-dali-cuda120")
+        )
+    for distribution in distributions:
+        try:
+            libraries[distribution] = package_version(distribution)
+        except PackageNotFoundError:
+            continue
+    contract["libraries"] = libraries
+
+    preprocessors: dict[str, str] = {}
+    for name in (
+        "processor",
+        "image_processor",
+        "video_processor",
+        "transform",
+        "_hub_processor",
+    ):
+        value = getattr(encoder, name, None)
+        if value is not None:
+            preprocessors[name.removeprefix("_")] = (
+                f"{type(value).__module__}.{type(value).__qualname__}"
+            )
+    dali = getattr(encoder, "_dali", None)
+    if dali is not None:
+        preprocessors["backend"] = f"{type(dali).__module__}.{type(dali).__qualname__}"
+    if preprocessors:
+        contract["preprocessors"] = preprocessors
+    return contract
 
 
 def _resume_state(
     api: HfApi,
     repo_id: str,
     expected: dict[str, object] | None = None,
-) -> tuple[int, int]:
-    """Return the contiguous paired-shard count and next source-image index."""
+) -> tuple[int, int, int]:
+    """Return paired-shard count, next source index, and saved row count."""
     files = set(api.list_repo_files(repo_id, repo_type="dataset"))
     shard_files: dict[int, set[str]] = {}
     pattern = re.compile(r"^shards/shard_(\d{6,})\.(safetensors|json)$")
@@ -257,6 +405,12 @@ def _resume_state(
         if match:
             shard_files.setdefault(int(match.group(1)), set()).add(match.group(2))
 
+    if any(
+        extensions != {"safetensors", "json"} for extensions in shard_files.values()
+    ):
+        raise RuntimeError(
+            f"Incomplete shard pair in {repo_id}; refusing unsafe resume"
+        )
     paired = {
         index
         for index, extensions in shard_files.items()
@@ -269,50 +423,112 @@ def _resume_state(
         raise RuntimeError(
             f"Non-contiguous shard files in {repo_id}; refusing unsafe resume"
         )
-    if count == 0:
-        return 0, 0
 
+    config: dict[str, object] | None = None
     if "config.json" in files:
         config_path = api.hf_hub_download(repo_id, "config.json", repo_type="dataset")
         config = json.loads(Path(config_path).read_text(encoding="utf-8"))
+        if not isinstance(config, dict):
+            raise RuntimeError(f"Invalid resume manifest in {repo_id}/config.json")
         if expected is not None:
-            strict_manifest = config.get("resume_version", 0) >= 1
-            mismatches: list[str] = []
-            for key, value in expected.items():
-                if key in config:
-                    if config[key] != value:
-                        mismatches.append(key)
-                elif key == "media_type":
-                    # Manifests written before media ingestion were image-only.
-                    if value != "image":
-                        mismatches.append(key)
-                elif (
-                    key == "media_column"
-                    and "media_type" not in config
-                    and expected.get("media_type") == "image"
-                ):
-                    # Legacy image manifests did not persist their source column.
-                    continue
-                elif strict_manifest:
-                    mismatches.append(key)
+            if config.get("resume_version", 0) < 3:
+                raise RuntimeError(
+                    f"Resume manifest for {repo_id} predates the complete "
+                    "encoder contract; refusing unsafe resume"
+                )
+            mismatches = [
+                key
+                for key, value in expected.items()
+                if key not in config or config[key] != value
+            ]
             if mismatches:
                 raise RuntimeError(
                     f"Resume contract mismatch for {repo_id}: {', '.join(mismatches)}"
                 )
-        if config.get("total_shards") == count:
-            cursor = config.get("next_global_idx", config.get("total_images"))
-            if isinstance(cursor, int) and not isinstance(cursor, bool) and cursor >= 0:
-                return count, cursor
+    if count == 0:
+        if config is None:
+            return 0, 0, 0
+        manifest_shards = config.get("total_shards")
+        manifest_cursor = config.get("next_global_idx")
+        manifest_total = config.get("total_images")
+        valid = (
+            isinstance(manifest_shards, int)
+            and not isinstance(manifest_shards, bool)
+            and manifest_shards == 0
+            and isinstance(manifest_cursor, int)
+            and not isinstance(manifest_cursor, bool)
+            and manifest_cursor >= 0
+            and isinstance(manifest_total, int)
+            and not isinstance(manifest_total, bool)
+            and manifest_total == 0
+        )
+        if not valid:
+            raise RuntimeError(
+                f"Resume manifest counters disagree with shard metadata in {repo_id}"
+            )
+        return 0, manifest_cursor, 0
 
-    metadata_name = f"shards/shard_{count - 1:06d}.json"
-    metadata_path = api.hf_hub_download(repo_id, metadata_name, repo_type="dataset")
-    metadata = json.loads(Path(metadata_path).read_text(encoding="utf-8"))
-    if not isinstance(metadata, list) or not metadata:
-        raise RuntimeError(f"Invalid resume metadata in {repo_id}/{metadata_name}")
-    cursor = metadata[-1].get("global_idx")
-    if not isinstance(cursor, int) or isinstance(cursor, bool) or cursor < 0:
-        raise RuntimeError(f"Invalid resume cursor in {repo_id}/{metadata_name}")
-    return count, cursor + 1
+    if config is None and expected is not None:
+        raise RuntimeError(
+            f"Missing resume manifest for {repo_id}; refusing unsafe resume"
+        )
+
+    total_images = 0
+    cursor = None
+    for index in range(count):
+        metadata_name = f"shards/shard_{index:06d}.json"
+        metadata_path = api.hf_hub_download(
+            repo_id,
+            metadata_name,
+            repo_type="dataset",
+        )
+        metadata = json.loads(Path(metadata_path).read_text(encoding="utf-8"))
+        if not isinstance(metadata, list) or not metadata:
+            raise RuntimeError(f"Invalid resume metadata in {repo_id}/{metadata_name}")
+        total_images += len(metadata)
+        for item in metadata:
+            item_cursor = item.get("global_idx") if isinstance(item, dict) else None
+            if (
+                not isinstance(item_cursor, int)
+                or isinstance(item_cursor, bool)
+                or item_cursor < 0
+                or (cursor is not None and item_cursor <= cursor)
+            ):
+                raise RuntimeError(
+                    f"Invalid resume cursor in {repo_id}/{metadata_name}"
+                )
+            cursor = item_cursor
+    metadata_cursor = cursor + 1
+    if config is not None:
+        manifest_shards = config.get("total_shards")
+        valid_shards = (
+            isinstance(manifest_shards, int)
+            and not isinstance(manifest_shards, bool)
+            and 0 <= manifest_shards <= count
+        )
+        if not valid_shards:
+            raise RuntimeError(
+                f"Resume manifest counters disagree with shard metadata in {repo_id}"
+            )
+        if manifest_shards == count:
+            manifest_cursor = config.get("next_global_idx")
+            manifest_total = config.get("total_images")
+            valid_cursor = (
+                isinstance(manifest_cursor, int)
+                and not isinstance(manifest_cursor, bool)
+                and manifest_cursor >= metadata_cursor
+            )
+            valid_total = (
+                isinstance(manifest_total, int)
+                and not isinstance(manifest_total, bool)
+                and manifest_total == total_images
+            )
+            if not valid_cursor or not valid_total:
+                raise RuntimeError(
+                    f"Resume manifest counters disagree with shard metadata in {repo_id}"
+                )
+            return count, manifest_cursor, total_images
+    return count, metadata_cursor, total_images
 
 
 def _build_shard_tensors(
@@ -362,7 +578,7 @@ def _generate_readme(encoder_id: str, name: str, cfg: dict) -> str:
         f"| Encoder | `{encoder_id}` |\n"
         f"| Dataset | `{cfg.get('dataset', '')}` |\n"
         f"| Subset | `{cfg.get('subset', 'N/A')}` |\n"
-        f"| Source image positions | {cfg.get('total_images', 0)} |\n"
+        f"| Saved embeddings | {cfg.get('total_images', 0)} |\n"
         f"| Shards | {cfg.get('total_shards', 0)} |\n"
         f"| Save mode | `{mode}` |\n"
         f"| Shape | `{shape}` |\n\n"
@@ -418,8 +634,8 @@ def process_dataset(
         raise ValueError("video_backend must be pyav or nvdec")
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", dataset_name):
         raise ValueError("dataset_name must be one safe path component")
-    if dataset_config.trust_remote_code and not dataset_config.revision:
-        raise ValueError("trust_remote_code requires an immutable dataset revision")
+    if not re.fullmatch(r"[0-9a-f]{40}", dataset_config.revision):
+        raise ValueError("dataset revision must be an immutable 40-hex commit")
     encoder_device = torch.device(getattr(encoder, "device", "cpu"))
     video_device: int | None = None
     if encoder_device.type == "cuda":
@@ -449,10 +665,13 @@ def process_dataset(
         if dataset_config.media_type == "video"
         else dataset_config.image_column
     )
+    encoder_runtime = _encoder_runtime_contract(encoder)
     resume_contract = {
         "encoder": encoder.model_id,
         "dataset": dataset_config.hf_id,
         "encoder_revision": encoder_config.revision or None,
+        "encoder_config": asdict(encoder_config),
+        "encoder_runtime": encoder_runtime,
         "dataset_revision": dataset_config.revision or None,
         "subset": dataset_config.subset,
         "split": dataset_config.split,
@@ -463,7 +682,11 @@ def process_dataset(
         "seq_len": encoder_config.num_tokens,
         "save_mode": save_mode,
     }
-    existing, skip_count = _resume_state(api, repo_id, resume_contract)
+    existing, skip_count, existing_images = _resume_state(
+        api,
+        repo_id,
+        resume_contract,
+    )
     if existing:
         print(f"Resuming {dataset_name}: {existing} shards, skipping {skip_count} imgs")
 
@@ -475,6 +698,7 @@ def process_dataset(
         revision=dataset_config.revision or None,
         trust_remote_code=dataset_config.trust_remote_code,
     )
+    ds = _configure_dataset_stream(ds, dataset_config)
 
     out = Path(output_dir) / dataset_name
     out.mkdir(parents=True, exist_ok=True)
@@ -494,6 +718,7 @@ def process_dataset(
     shard_chunks: deque[tuple[torch.Tensor, list[dict]]] = deque()
     shard_fill = 0
     global_idx = 0
+    emitted_new = 0
     t0 = time.time()
     pbar = tqdm(desc=f"{dataset_name} [shard {shard_idx}]", unit="img")
 
@@ -540,7 +765,7 @@ def process_dataset(
             uploader.submit(shard_tensors, emit_meta, shard_idx, out)
             shard_idx += 1
             elapsed = time.time() - t0
-            speed = (global_idx - skip_count) / max(elapsed, 1)
+            speed = emitted_new / max(elapsed, 1)
             pbar.set_description(
                 f"{dataset_name} [shard {shard_idx}] {speed:.0f} img/s"
             )
@@ -557,6 +782,48 @@ def process_dataset(
         shard_chunks.append((chunk, metas))
         shard_fill += chunk.shape[0]
 
+    def _consume_encoded(
+        preprocessed: object,
+        media: list[MediaInput],
+        metadata: list[dict],
+    ) -> None:
+        nonlocal emitted_new
+        embs, metas = _encode_preprocessed_safe(
+            encoder,
+            preprocessed,
+            media,
+            metadata,
+        )
+        if embs is None:
+            return
+        if not isinstance(embs, torch.Tensor) or embs.ndim < 1:
+            raise TypeError("Encoder must return a batched tensor")
+        if embs.shape[0] != len(metas):
+            raise ValueError(
+                "Encoder batch size does not match its source metadata: "
+                f"{embs.shape[0]} != {len(metas)}"
+            )
+        if max_images:
+            take = min(embs.shape[0], max_images - emitted_new)
+            embs = embs[:take]
+            metas = metas[:take]
+        ok = embs.shape[0]
+        if ok:
+            _accumulate(embs, metas)
+            emitted_new += ok
+            pbar.update(ok)
+
+    def _consume_direct(
+        media: list[MediaInput],
+        metadata: list[dict],
+    ) -> None:
+        """Synchronously process an output-capped batch without over-reading."""
+        try:
+            _consume_encoded(_preprocess_safe(encoder, media), media, metadata)
+        finally:
+            for item in media:
+                item.close()
+
     def _consume_prefetch(
         future: Future,
         media: list[MediaInput],
@@ -564,17 +831,7 @@ def process_dataset(
     ) -> None:
         """Encode one owned prefetch batch and always release its media."""
         try:
-            preprocessed = future.result()
-            embs, metas = _encode_preprocessed_safe(
-                encoder,
-                preprocessed,
-                media,
-                metadata,
-            )
-            ok = embs.shape[0] if embs is not None else 0
-            if embs is not None:
-                _accumulate(embs, metas)
-            pbar.update(ok)
+            _consume_encoded(future.result(), media, metadata)
         finally:
             for item in media:
                 item.close()
@@ -607,70 +864,85 @@ def process_dataset(
 
     try:
         for sample_idx, sample in enumerate(ds):
-            if max_images and (global_idx - skip_count) >= max_images:
+            if max_images and emitted_new >= max_images:
                 break
-            try:
-                raw_media = _extract_media(sample, dataset_config)
-            except Exception:
-                continue
+            raw_media = _extract_media(sample, dataset_config)
 
             item_offset = 0
             if global_idx < skip_count:
                 item_offset = min(skip_count - global_idx, len(raw_media))
                 global_idx += item_offset
                 raw_media = raw_media[item_offset:]
-            if max_images:
-                remaining = max_images - (global_idx - skip_count)
-                raw_media = raw_media[:remaining]
-            if not raw_media:
-                continue
+            candidate_offset = 0
+            while candidate_offset < len(raw_media):
+                chunk_size = len(raw_media) - candidate_offset
+                if max_images:
+                    remaining_outputs = max_images - emitted_new - len(img_buf)
+                    if remaining_outputs <= 0:
+                        break
+                    chunk_size = min(chunk_size, remaining_outputs)
+                raw_chunk = raw_media[candidate_offset : candidate_offset + chunk_size]
+                prepared = _prepare_media_parallel(
+                    raw_chunk,
+                    dataset_config,
+                    encoder_config.frames_per_clip,
+                    prep_pool,
+                    video_backend,
+                    video_device,
+                )
 
-            prepared = _prepare_media_parallel(
-                raw_media,
-                dataset_config,
-                encoder_config.frames_per_clip,
-                prep_pool,
-                video_backend,
-                video_device,
-            )
+                for relative_idx, item in enumerate(prepared):
+                    item_idx = item_offset + candidate_offset + relative_idx
+                    if item is None:
+                        global_idx += 1
+                        continue
 
-            for relative_idx, item in enumerate(prepared):
-                item_idx = item_offset + relative_idx
-                if item is None:
+                    img_buf.append(item)
+                    if dataset_config.media_type == "video":
+                        metadata = {
+                            "global_idx": global_idx,
+                            "sample_idx": sample_idx,
+                            "video_idx": item_idx,
+                        }
+                    else:
+                        metadata = {
+                            "global_idx": global_idx,
+                            "sample_idx": sample_idx,
+                            "image_idx": item_idx,
+                        }
+                    meta_buf.append(metadata)
                     global_idx += 1
-                    continue
 
-                img_buf.append(item)
-                if dataset_config.media_type == "video":
-                    metadata = {
-                        "global_idx": global_idx,
-                        "sample_idx": sample_idx,
-                        "video_idx": item_idx,
-                    }
-                else:
-                    metadata = {
-                        "global_idx": global_idx,
-                        "sample_idx": sample_idx,
-                        "image_idx": item_idx,
-                    }
-                meta_buf.append(metadata)
-                global_idx += 1
+                    if len(img_buf) >= batch_size or (
+                        max_images and len(img_buf) >= max_images - emitted_new
+                    ):
+                        if max_images:
+                            _consume_direct(img_buf, meta_buf)
+                        else:
+                            # Queue current CPU work first, then encode the previous
+                            # batch while this batch is being preprocessed.
+                            _rotate_prefetch(img_buf, meta_buf)
+                        _flush_shard_buf()
+                        img_buf, meta_buf = [], []
 
-                if len(img_buf) >= batch_size:
-                    # Queue current CPU work first, then encode the previous
-                    # batch while this batch is being preprocessed.
-                    _rotate_prefetch(img_buf, meta_buf)
-                    _flush_shard_buf()
-                    img_buf, meta_buf = [], []
-
-                if max_images and (global_idx - skip_count) >= max_images:
+                candidate_offset += chunk_size
+                if max_images and emitted_new >= max_images:
                     break
-            if max_images and (global_idx - skip_count) >= max_images:
+            if max_images and emitted_new >= max_images:
                 break
+
+        if global_idx < skip_count:
+            raise RuntimeError(
+                "Dataset ended before the persisted resume cursor; "
+                "refusing to rewrite source state"
+            )
 
         # A partial batch can preprocess while the last full batch encodes.
         if img_buf:
-            _rotate_prefetch(img_buf, meta_buf)
+            if max_images:
+                _consume_direct(img_buf, meta_buf)
+            else:
+                _rotate_prefetch(img_buf, meta_buf)
             img_buf, meta_buf = [], []
 
         # Drain the final in-flight batch, then emit every newly complete shard.
@@ -700,13 +972,16 @@ def process_dataset(
         "encoder": encoder.model_id,
         "dataset": dataset_config.hf_id,
         "encoder_revision": encoder_config.revision or None,
+        "encoder_config": asdict(encoder_config),
+        "encoder_runtime": encoder_runtime,
         "dataset_revision": dataset_config.revision or None,
         "subset": dataset_config.subset,
         "split": dataset_config.split,
         "media_type": dataset_config.media_type,
         "media_column": media_column,
-        "total_images": global_idx,
-        "resume_version": 1,
+        "video_backend": video_backend,
+        "total_images": existing_images + emitted_new,
+        "resume_version": 3,
         "next_global_idx": global_idx,
         "total_shards": shard_idx,
         "shard_size": shard_size,
@@ -723,5 +998,5 @@ def process_dataset(
     elapsed = time.time() - t0
     print(
         f"Done: {dataset_name} -> {repo_id}  "
-        f"({shard_idx} shards, {global_idx} imgs, {elapsed:.0f}s)"
+        f"({shard_idx} shards, {existing_images + emitted_new} imgs, {elapsed:.0f}s)"
     )

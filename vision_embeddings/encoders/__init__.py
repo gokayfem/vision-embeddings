@@ -10,6 +10,7 @@ from .defaults import DEFAULT_ENCODERS
 from .hf_video import HFVideoEncoder
 from .hf_vision import HFVisionEncoder
 from .qwen35 import Qwen35Encoder
+from .timm_vision import TimmVisionEncoder
 from .torch_hub import TorchHubEncoder
 
 __all__ = [
@@ -17,6 +18,7 @@ __all__ = [
     "HFVideoEncoder",
     "HFVisionEncoder",
     "Qwen35Encoder",
+    "TimmVisionEncoder",
     "TorchHubEncoder",
     "create_encoder",
     "get_encoder_config",
@@ -31,6 +33,7 @@ _LOADER_MAP: dict[str, type[BaseEncoder]] = {
     "hf_video": HFVideoEncoder,
     "torch_hub": TorchHubEncoder,
     "qwen35": Qwen35Encoder,
+    "timm": TimmVisionEncoder,
 }
 
 

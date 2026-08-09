@@ -136,7 +136,12 @@ def _process(
     pipeline.process_dataset(
         encoder=encoder,  # type: ignore[arg-type]
         dataset_config=dataset_config
-        or DatasetConfig(hf_id="offline/dataset", image_column="image", split="train"),
+        or DatasetConfig(
+            hf_id="offline/dataset",
+            image_column="image",
+            split="train",
+            revision="c" * 40,
+        ),
         encoder_config=EncoderConfig(
             model_id=encoder.model_id,
             embed_dim=2,
@@ -243,6 +248,7 @@ def test_uneven_batches_emit_ordered_full_and_partial_shards_with_metadata(
             hf_id="offline/dataset",
             image_column="images",
             split="train",
+            revision="c" * 40,
             multi_image=True,
         ),
         shard_size=4,
@@ -425,6 +431,57 @@ def test_invalid_images_are_skipped_without_reordering_valid_metadata(
     ]
 
 
+def test_generated_readme_labels_saved_rows_not_source_positions() -> None:
+    readme = pipeline._generate_readme(
+        "owner/model",
+        "dataset",
+        {
+            "dataset": "owner/source",
+            "total_images": 2,
+            "total_shards": 1,
+        },
+    )
+
+    assert "| Saved embeddings | 2 |" in readme
+    assert "Source image positions" not in readme
+
+
+def test_multi_image_output_cap_continues_after_invalid_candidates(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    images = [
+        _BrokenImage(),
+        Image.new("RGB", (12, 12), (6, 0, 0)),
+        Image.new("RGB", (12, 12), (7, 0, 0)),
+    ]
+    records: list[tuple[int, dict[str, torch.Tensor], list[dict]]] = []
+
+    _process(
+        monkeypatch,
+        tmp_path,
+        [{"image": images}],
+        _Encoder(),
+        records,
+        dataset_config=DatasetConfig(
+            hf_id="offline/dataset",
+            image_column="image",
+            split="train",
+            multi_image=True,
+            revision="c" * 40,
+        ),
+        shard_size=8,
+        batch_size=2,
+        max_images=2,
+    )
+
+    assert records[0][1]["embeddings"][:, 0, 0].tolist() == [6, 7]
+    assert records[0][2] == [
+        {"global_idx": 1, "sample_idx": 0, "image_idx": 1},
+        {"global_idx": 2, "sample_idx": 0, "image_idx": 2},
+    ]
+
+
 def test_background_uploader_propagates_worker_errors(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -462,6 +519,68 @@ def test_shard_rows_are_bounded_by_float16_payload_size() -> None:
 
     assert pipeline._bounded_shard_size(config, 1000, "tokens") == 41
     assert pipeline._bounded_shard_size(config, 1000, "pooled") == 1000
+
+
+def test_encoder_item_failure_aborts_instead_of_persisting_a_hole(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    class FailingEncoder(_Encoder):
+        def encode_preprocessed(self, values: list[int]) -> torch.Tensor:
+            raise RuntimeError("batch rejected")
+
+        def encode_batch(self, images: list[object]) -> torch.Tensor:
+            values = [_image_value(image) for image in images]
+            if 2 in values:
+                raise RuntimeError("item rejected")
+            return _tokens(values)
+
+    images = [Image.new("RGB", (12, 12), color=(value, 0, 0)) for value in (1, 2)]
+    records: list[tuple[int, dict[str, torch.Tensor], list[dict]]] = []
+    try:
+        with pytest.raises(RuntimeError, match="Encoder failed.*global_idx.*1"):
+            _process(
+                monkeypatch,
+                tmp_path,
+                [{"image": image} for image in images],
+                FailingEncoder(),
+                records,
+                shard_size=2,
+                batch_size=2,
+            )
+    finally:
+        for image in images:
+            image.close()
+
+    assert records == []
+
+
+def test_encoder_batch_cardinality_must_match_source_metadata(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    class TruncatingEncoder(_Encoder):
+        def encode_preprocessed(self, values: list[int]) -> torch.Tensor:
+            return _tokens(values[:1])
+
+    images = [Image.new("RGB", (12, 12), color=(value, 0, 0)) for value in (1, 2)]
+    records: list[tuple[int, dict[str, torch.Tensor], list[dict]]] = []
+    try:
+        with pytest.raises(ValueError, match="batch size.*metadata"):
+            _process(
+                monkeypatch,
+                tmp_path,
+                [{"image": image} for image in images],
+                TruncatingEncoder(),
+                records,
+                shard_size=2,
+                batch_size=2,
+            )
+    finally:
+        for image in images:
+            image.close()
+
+    assert records == []
 
 
 def test_video_items_use_video_column_cap_positions_and_close_prepared_media(
@@ -517,6 +636,7 @@ def test_video_items_use_video_column_cap_positions_and_close_prepared_media(
             image_column="image",
             split="train",
             media_type="video",
+            revision="c" * 40,
             video_column="clip",
         ),
         shard_size=8,
@@ -530,10 +650,117 @@ def test_video_items_use_video_column_cap_positions_and_close_prepared_media(
         (10, "video", 4, "nvdec", None),
         (None, "video", 4, "nvdec", None),
         (12, "video", 4, "nvdec", None),
+        (13, "video", 4, "nvdec", None),
     ]
-    assert encoder.preprocess_calls == [[10, 12]]
+    assert encoder.preprocess_calls == [[10, 12], [13]]
     assert records[0][2] == [
         {"global_idx": 0, "sample_idx": 0, "video_idx": 0},
         {"global_idx": 2, "sample_idx": 2, "video_idx": 0},
+        {"global_idx": 3, "sample_idx": 3, "video_idx": 0},
     ]
-    assert [video.close_calls for video in prepared_videos] == [1, 1]
+    assert [video.close_calls for video in prepared_videos] == [1, 1, 1]
+
+
+class _SchemaStream:
+    def __init__(self, features) -> None:
+        self.features = features
+        self.selected: list[str] | None = None
+        self.casted = None
+
+    def select_columns(self, columns):
+        self.selected = list(columns)
+        return self
+
+    def cast_column(self, column, feature):
+        self.casted = (column, feature)
+        return self
+
+
+@pytest.mark.parametrize("multi_image", [False, True], ids=["scalar", "sequence"])
+def test_dataset_stream_selects_only_media_and_disables_eager_decode(
+    multi_image: bool,
+) -> None:
+    from datasets import Features
+    from datasets import Image as DatasetImage
+    from datasets import Sequence as DatasetSequence
+
+    image_feature = DatasetImage()
+    feature = DatasetSequence(feature=image_feature) if multi_image else image_feature
+    stream = _SchemaStream(Features({"image": feature, "unused_image": DatasetImage()}))
+    config = DatasetConfig(
+        hf_id="offline/dataset",
+        image_column="image",
+        split="train",
+        multi_image=multi_image,
+        revision="c" * 40,
+    )
+
+    configured = pipeline._configure_dataset_stream(stream, config)
+
+    assert configured is stream
+    assert stream.selected == ["image"]
+    assert stream.casted is not None
+    _, lazy_feature = stream.casted
+    lazy_image = lazy_feature.feature if multi_image else lazy_feature
+    assert lazy_image.decode is False
+
+
+@pytest.mark.parametrize(
+    ("multi_image", "dtype"),
+    [(False, "string"), (True, "binary")],
+    ids=["scalar-path", "sequence-bytes"],
+)
+def test_dataset_stream_accepts_lazy_path_and_byte_columns(
+    multi_image: bool,
+    dtype: str,
+) -> None:
+    from datasets import Features, Value
+    from datasets import Sequence as DatasetSequence
+
+    value = Value(dtype)
+    feature = DatasetSequence(feature=value) if multi_image else value
+    stream = _SchemaStream(Features({"image": feature}))
+    config = DatasetConfig(
+        hf_id="offline/dataset",
+        image_column="image",
+        split="train",
+        multi_image=multi_image,
+        revision="c" * 40,
+    )
+
+    configured = pipeline._configure_dataset_stream(stream, config)
+
+    assert configured is stream
+    assert stream.selected == ["image"]
+    assert stream.casted is None
+
+
+@pytest.mark.parametrize(
+    ("shape", "multi_image", "message"),
+    [
+        ("missing", False, "missing image column"),
+        ("scalar", True, "image list"),
+        ("list", False, "one image"),
+    ],
+)
+def test_dataset_rows_reject_missing_or_incompatible_media_shapes(
+    shape: str,
+    multi_image: bool,
+    message: str,
+) -> None:
+    config = DatasetConfig(
+        hf_id="offline/dataset",
+        image_column="image",
+        split="train",
+        multi_image=multi_image,
+    )
+    image = Image.new("RGB", (12, 12))
+    sample = (
+        {} if shape == "missing" else {"image": [image] if shape == "list" else image}
+    )
+
+    try:
+        with pytest.raises((KeyError, TypeError), match=message):
+            pipeline._extract_media(sample, config)
+    finally:
+        image.close()

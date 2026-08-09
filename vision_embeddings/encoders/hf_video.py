@@ -9,7 +9,7 @@ import numpy as np
 import torch
 from PIL import Image
 
-from ..config import EncoderConfig
+from ..config import EncoderConfig, _is_immutable_revision
 from ..media import MediaInput, VideoFrames
 from .base import BaseEncoder
 
@@ -81,19 +81,24 @@ class HFVideoEncoder(BaseEncoder):
         self._dtype = dtype if self._device.type != "cpu" else torch.float32
         self._frames = config.frames_per_clip
 
-        if config.trust_remote_code and not config.revision:
-            raise ValueError("trust_remote_code requires an immutable model revision")
+        if not _is_immutable_revision(config.revision):
+            raise ValueError(
+                "Hugging Face encoders require an immutable 40-hex model revision"
+            )
         revision = config.revision or None
+        code_revision = config.code_revision or revision
         self.processor = AutoVideoProcessor.from_pretrained(
             config.model_id,
             revision=revision,
             trust_remote_code=config.trust_remote_code,
+            code_revision=code_revision,
         )
         self.model = (
             AutoModel.from_pretrained(
                 config.model_id,
                 revision=revision,
                 trust_remote_code=config.trust_remote_code,
+                code_revision=code_revision,
                 dtype=self._dtype,
             )
             .to(self._device)
@@ -101,11 +106,13 @@ class HFVideoEncoder(BaseEncoder):
         )
 
         eager_model = self.model
+        self._compiled = False
         if compile_model:
             try:
                 logger.info("Compiling model (first batch will be slow)...")
                 self.model = torch.compile(eager_model, dynamic=True)
                 self._warmup(config.resolution)
+                self._compiled = True
             except Exception as exc:
                 logger.warning("torch.compile failed, retrying eager: %s", exc)
                 self.model = eager_model
@@ -145,6 +152,9 @@ class HFVideoEncoder(BaseEncoder):
     def encode_preprocessed(self, inputs: dict[str, torch.Tensor]) -> torch.Tensor:
         """GPU: preprocessed inputs -> embeddings on CPU."""
         video_input_names = getattr(self.processor, "model_input_names", ())
+        batch_size = next(
+            value.shape[0] for value in inputs.values() if torch.is_tensor(value)
+        )
         dev_inputs = {}
         for key, value in inputs.items():
             if not torch.is_tensor(value):
@@ -169,7 +179,7 @@ class HFVideoEncoder(BaseEncoder):
             tokens = self.model.get_vision_features(**dev_inputs)
         else:
             tokens = self.model(**dev_inputs).last_hidden_state
-        return tokens.to(device="cpu", dtype=torch.float16)
+        return self._finalize_embeddings(tokens, batch_size)
 
     @torch.inference_mode()
     def encode_batch(self, media: list[MediaInput]) -> torch.Tensor:
