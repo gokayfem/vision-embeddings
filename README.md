@@ -214,11 +214,12 @@ The pipeline benchmark uses synthetic tensors and no downloads, credentials, or
 network. The Qwen benchmark uses only supplied media paths. The generic model
 laboratory streams a tiny revision-pinned real dataset, validates shape/dtype,
 finiteness, and every single-vs-batch output row, and records model/checkpoint
-identity, decode backend, combined preprocessing-plus-encode throughput,
-encode-only throughput, and VRAM without media payloads. Each model-lab run
+identity, requested/effective compile status, decode backend, combined
+preprocessing-plus-encode throughput, encode-only throughput, and VRAM without
+media payloads. Each model-lab run
 executes in a child process whose model, dataset, Hub, assets, Xet,
 dynamic-module, Torch, compiler, CUDA, and temporary caches are deleted and
-verified by the parent.
+verified by the parent. Its default path stops after the encoder measurements.
 
 ```bash
 pip install -e ".[all,dev]"
@@ -232,8 +233,32 @@ python benchmarks/benchmark_models.py \
     --encoder dinov2-small \
     --dataset-preset probe-beans \
     --samples 2 --rounds 5 --warmup 2 --no-compile
+
+# Opt-in local-sink process_dataset qualification, using the same real samples
+python benchmarks/benchmark_models.py \
+    --encoder dinov2-small \
+    --dataset-preset probe-cifar10 \
+    --samples 32 --batch-size 32 --pipeline-shard-size 8 \
+    --rounds 20 --warmup 5 --no-compile --pipeline-check
 python -m pytest -q
 ```
+
+`--pipeline-check` requires at least two selected media items and runs after the
+normal encoder measurements inside the same isolated child. It reuses that
+child’s loaded encoder and materialized real
+media, but injects a pinned local stream identity and an HfApi-compatible
+temporary filesystem sink. It first stops at a deterministic successful-output
+boundary, then resumes against the same sink. The scorecard covers real
+`process_dataset` scheduling, preprocessing and encoding, atomic shard pairs,
+safetensors and metadata serialization, ordered `global_idx` values without
+duplicates, manifest totals/cursor, exact saved rows, and staging/workspace
+deletion. It reports only aggregate elapsed seconds, items/s, configured
+batch/shard sizes, per-stage call counts/times, shard count, local commit
+count/time/bytes, counters, and boolean invariants. This is a deterministic
+local-sink end-to-end contract and
+serialization scorecard, **not Hub upload or Hub
+throughput**; it performs no qualification upload and removes the temporary
+sink before the child exits.
 
 ## Bounded Real-Media Validation
 

@@ -399,17 +399,27 @@ def _resume_state(
     """Return paired-shard count, next source index, and saved row count."""
     files = set(api.list_repo_files(repo_id, repo_type="dataset"))
     shard_files: dict[int, set[str]] = {}
+    shard_paths: dict[int, list[str]] = {}
     pattern = re.compile(r"^shards/shard_(\d{6,})\.(safetensors|json)$")
     for filename in files:
         match = pattern.fullmatch(filename)
         if match:
-            shard_files.setdefault(int(match.group(1)), set()).add(match.group(2))
+            index = int(match.group(1))
+            shard_files.setdefault(index, set()).add(match.group(2))
+            shard_paths.setdefault(index, []).append(filename)
 
-    if any(
-        extensions != {"safetensors", "json"} for extensions in shard_files.values()
-    ):
+    incomplete = sorted(
+        index
+        for index, extensions in shard_files.items()
+        if extensions != {"safetensors", "json"}
+    )
+    if incomplete:
+        orphan_paths = sorted(
+            path for index in incomplete for path in shard_paths[index]
+        )
         raise RuntimeError(
-            f"Incomplete shard pair in {repo_id}; refusing unsafe resume"
+            f"Incomplete shard pair in {repo_id}; orphan remote paths: "
+            f"{', '.join(orphan_paths)}. These paths must be removed before resume"
         )
     paired = {
         index

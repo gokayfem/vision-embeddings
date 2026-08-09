@@ -118,34 +118,28 @@ def test_upload_shard_uses_one_paired_commit_then_deletes_local_files(
     assert not metadata_path.exists()
 
 
-def test_upload_shard_falls_back_to_exact_per_file_paths_then_deletes(
+def test_upload_shard_commit_failure_propagates_without_partial_upload_or_deletion(
     tmp_path: Path,
 ) -> None:
     api = _FakeApi(fail_commit=True)
+    tensor_path = tmp_path / "shards" / "shard_000042.safetensors"
+    metadata_path = tmp_path / "shards" / "shard_000042.json"
 
-    tensor_path, metadata_path = _upload(tmp_path, api, delete_local=True)
+    with pytest.raises(RuntimeError, match="simulated create_commit failure"):
+        _upload(tmp_path, api, delete_local=True)
 
     assert len(api.commits) == 1
-    assert len(api.uploads) == 2
-    assert [upload["file"].remote_path for upload in api.uploads] == _REMOTE_PATHS
-    assert [upload["file"].local_path for upload in api.uploads] == [
-        tensor_path,
-        metadata_path,
-    ]
-    for upload in api.uploads:
-        _assert_call_identity(upload)
-    assert api.uploads[0]["file"].content == api.commits[0]["files"][0].content
-    assert api.uploads[1]["file"].content == api.commits[0]["files"][1].content
-    _assert_metadata_file(api.uploads[1]["file"])
-    assert not tensor_path.exists()
-    assert not metadata_path.exists()
+    assert api.uploads == []
+    assert tensor_path.read_bytes() == api.commits[0]["files"][0].content
+    assert metadata_path.read_bytes() == api.commits[0]["files"][1].content
+    assert tensor_path.stat().st_size > 0
+    assert json.loads(metadata_path.read_text(encoding="utf-8")) == _METADATA
 
 
-@pytest.mark.parametrize("fail_commit", [False, True], ids=["paired", "fallback"])
 def test_upload_shard_retains_both_local_files_when_requested(
-    tmp_path: Path, fail_commit: bool
+    tmp_path: Path,
 ) -> None:
-    api = _FakeApi(fail_commit=fail_commit)
+    api = _FakeApi()
 
     tensor_path, metadata_path = _upload(tmp_path, api, delete_local=False)
 
@@ -154,4 +148,4 @@ def test_upload_shard_retains_both_local_files_when_requested(
     assert metadata_path.is_file()
     assert json.loads(metadata_path.read_text(encoding="utf-8")) == _METADATA
     assert [file.remote_path for file in api.commits[0]["files"]] == _REMOTE_PATHS
-    assert len(api.uploads) == (2 if fail_commit else 0)
+    assert api.uploads == []

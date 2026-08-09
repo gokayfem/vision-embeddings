@@ -52,22 +52,12 @@ def upload_shard_batched(
         ),
     ]
 
-    try:
-        api.create_commit(
-            repo_id=repo_id,
-            repo_type="dataset",
-            operations=operations,
-            commit_message=f"Add shard {shard_idx:06d}",
-        )
-    except Exception as exc:
-        logger.warning("Batched commit failed, falling back to per-file: %s", exc)
-        for path in (t_path, m_path):
-            api.upload_file(
-                path_or_fileobj=str(path),
-                path_in_repo=f"shards/{path.name}",
-                repo_id=repo_id,
-                repo_type="dataset",
-            )
+    api.create_commit(
+        repo_id=repo_id,
+        repo_type="dataset",
+        operations=operations,
+        commit_message=f"Add shard {shard_idx:06d}",
+    )
 
     if delete_local:
         t_path.unlink(missing_ok=True)

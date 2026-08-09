@@ -267,13 +267,45 @@ def test_existing_shard_discovery_counts_only_the_contiguous_paired_prefix(
     )
 
 
-def test_existing_shard_discovery_rejects_an_unpaired_tensor(
+@pytest.mark.parametrize(
+    ("files", "orphan_path"),
+    [
+        (
+            [
+                "shards/shard_000000.json",
+                "shards/shard_000000.safetensors",
+                "shards/shard_000001.safetensors",
+            ],
+            "shards/shard_000001.safetensors",
+        ),
+        (
+            [
+                "shards/shard_000000.json",
+                "shards/shard_000000.safetensors",
+                "shards/shard_000001.json",
+                "shards/shard_000002.json",
+                "shards/shard_000002.safetensors",
+            ],
+            "shards/shard_000001.json",
+        ),
+    ],
+    ids=["trailing", "interior"],
+)
+def test_existing_shard_discovery_reports_orphan_path_and_remediation(
     tmp_path: Path,
+    files: list[str],
+    orphan_path: str,
 ) -> None:
-    api = _FakeApi(tmp_path, ["shards/shard_000000.safetensors"])
+    api = _FakeApi(tmp_path, files)
 
-    with pytest.raises(RuntimeError, match="Incomplete shard pair"):
+    with pytest.raises(RuntimeError) as error:
         pipeline._resume_state(api, "owner/fake-embeddings")
+
+    assert (
+        f"Incomplete shard pair in owner/fake-embeddings; "
+        f"orphan remote paths: {orphan_path}."
+    ) in str(error.value)
+    assert "must be removed before resume" in str(error.value)
 
 
 def test_discovery_recognizes_a_seven_digit_shard_index(tmp_path: Path) -> None:

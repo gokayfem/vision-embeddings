@@ -1,0 +1,67 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Python ${{ matrix.python-version }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.13"]
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+          cache-dependency-path: pyproject.toml
+
+      - name: Install CPU dependencies and package
+        run: |
+          python -m pip install --index-url https://download.pytorch.org/whl/cpu torch torchvision
+          python -m pip install ".[dev,timm]"
+
+      - name: Run Ruff
+        if: matrix.python-version == '3.13'
+        run: ruff check .
+
+      - name: Run CPU test suite
+        env:
+          CUDA_VISIBLE_DEVICES: ""
+        run: python -m pytest
+
+      - name: Build and smoke-test wheel
+        if: matrix.python-version == '3.13'
+        env:
+          CUDA_VISIBLE_DEVICES: ""
+          HF_HUB_OFFLINE: "1"
+          HF_DATASETS_OFFLINE: "1"
+          TRANSFORMERS_OFFLINE: "1"
+          HF_HUB_DISABLE_TELEMETRY: "1"
+          HF_TOKEN: ""
+          HUGGING_FACE_HUB_TOKEN: ""
+        run: |
+          pip wheel . --no-deps --wheel-dir "$RUNNER_TEMP/wheelhouse"
+          python -m pip install --no-deps --target "$RUNNER_TEMP/wheel-smoke" "$RUNNER_TEMP"/wheelhouse/*.whl
+          cd "$RUNNER_TEMP"
+          export PYTHONPATH="$RUNNER_TEMP/wheel-smoke"
+          python -c "import vision_embeddings"
+          python -m vision_embeddings --list-encoders
+          python -m vision_embeddings --list-datasets
+          python -m vision_embeddings --help

@@ -24,6 +24,52 @@ def _args(*values: str):
     return args
 
 
+def test_pipeline_check_is_opt_in() -> None:
+    default = _args(
+        "--encoder",
+        "dinov2-small",
+        "--dataset-preset",
+        "probe-beans",
+    )
+    enabled = _args(
+        "--encoder",
+        "dinov2-small",
+        "--dataset-preset",
+        "probe-beans",
+        "--pipeline-check",
+    )
+
+    assert default.pipeline_check is False
+    assert enabled.pipeline_check is True
+
+
+def test_pipeline_check_requires_two_selected_media_items() -> None:
+    with pytest.raises(ValueError, match="at least two media items"):
+        benchmark._run_pipeline_check(
+            encoder=None,
+            media=[object()],
+            encoder_config=None,
+            args=types.SimpleNamespace(),
+        )
+
+
+def test_pipeline_check_is_additive_to_existing_report_schema(tmp_path: Path) -> None:
+    output = tmp_path / "model-lab.json"
+    benchmark._persist_result(output, {"run_id": "default"})
+    benchmark._persist_result(
+        output,
+        {
+            "run_id": "qualified",
+            "pipeline_check": {"contract_status": "passed"},
+        },
+    )
+
+    report = json.loads(output.read_text(encoding="utf-8"))
+    assert report["schema_version"] == 2
+    assert "pipeline_check" not in report["runs"][0]
+    assert report["runs"][1]["pipeline_check"] == {"contract_status": "passed"}
+
+
 def test_dataset_preset_needs_no_duplicate_revision() -> None:
     args = _args("--encoder", "dinov2-small", "--dataset-preset", "probe-beans")
 
@@ -200,3 +246,142 @@ def test_cache_environment_forwards_parent_login_token(
     env = benchmark._cache_environment(tmp_path, "run-id")
 
     assert env["HF_TOKEN"] == "private-token"
+
+
+@pytest.mark.parametrize(
+    "path_in_repo",
+    ("../escape", "/escape", "C:/escape", r"C:\escape", r"nested\escape"),
+)
+def test_local_sink_rejects_paths_outside_its_repository(
+    tmp_path: Path, path_in_repo: str
+) -> None:
+    sink = benchmark._LocalHfApiSink(tmp_path / "sink")
+
+    with pytest.raises(ValueError, match="stay inside"):
+        sink._destination(path_in_repo)
+
+
+def test_pipeline_check_uses_real_pipeline_with_local_sink(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import torch
+    from PIL import Image
+
+    from vision_embeddings import pipeline
+    from vision_embeddings.config import EncoderConfig
+
+    class FakeEncoder:
+        model_id = "qualification-fake"
+        device = "cpu"
+        num_tokens = 2
+        embed_dim = 3
+
+        def preprocess(self, values):
+            rows = [
+                torch.full(
+                    (self.num_tokens, self.embed_dim),
+                    float(index + 1),
+                    dtype=torch.float16,
+                )
+                for index, _ in enumerate(values)
+            ]
+            return torch.stack(rows)
+
+        def encode_preprocessed(self, prepared):
+            return prepared.clone()
+
+        def encode_batch(self, values):
+            return self.encode_preprocessed(self.preprocess(values))
+
+    encoder_config = EncoderConfig(
+        model_id="qualification-fake",
+        embed_dim=3,
+        num_tokens=2,
+        resolution=16,
+    )
+    media = [
+        Image.new("RGB", (16, 16), color=(index, index + 1, index + 2))
+        for index in range(3)
+    ]
+    args = types.SimpleNamespace(
+        media_type="image",
+        video_backend="pyav",
+        batch_size=2,
+        pipeline_shard_size=2,
+    )
+    qualification_root = tmp_path / "qualification"
+
+    def local_workspace(**kwargs):
+        assert kwargs["prefix"] == "vision-embeddings-pipeline-check-"
+        qualification_root.mkdir()
+        return str(qualification_root)
+
+    original_hf_api = pipeline.HfApi
+    original_load_dataset = pipeline.load_dataset
+    original_prepare_media = pipeline.prepare_media
+    original_preprocess_safe = pipeline._preprocess_safe
+    original_encode_preprocessed_safe = pipeline._encode_preprocessed_safe
+    original_upload_shard = pipeline.upload_shard_batched
+    original_upload_manifest = pipeline.upload_config_and_readme
+    monkeypatch.setattr(benchmark.tempfile, "mkdtemp", local_workspace)
+
+    scorecard = benchmark._run_pipeline_check(
+        FakeEncoder(),
+        media,
+        encoder_config,
+        args,
+    )
+
+    assert scorecard["contract_status"] == "passed"
+    assert scorecard["shard_count"] == 2
+    assert scorecard["serialized_bytes"] > 0
+    assert scorecard["local_commit_count"] == 4
+    assert scorecard["local_commit_seconds"] >= 0
+    assert scorecard["local_commit_bytes"] > scorecard["serialized_bytes"]
+    assert scorecard["total_images"] == 3
+    assert scorecard["next_global_idx"] == 3
+    assert scorecard["saved_rows"] == 3
+    assert scorecard["pipeline_runs"] == 2
+    assert scorecard["resume_boundary"] == 1
+    assert scorecard["stages"].keys() == {
+        "preprocess",
+        "encode",
+        "shard_persist",
+        "manifest_persist",
+    }
+    assert {name: stage["calls"] for name, stage in scorecard["stages"].items()} == {
+        "preprocess": 2,
+        "encode": 2,
+        "shard_persist": 2,
+        "manifest_persist": 2,
+    }
+    assert all(stage["seconds"] >= 0 for stage in scorecard["stages"].values())
+    assert all(scorecard["invariants"].values())
+    assert set(scorecard) == {
+        "contract_status",
+        "batch_size",
+        "elapsed_seconds",
+        "invariants",
+        "local_commit_bytes",
+        "local_commit_count",
+        "local_commit_seconds",
+        "items_per_second",
+        "next_global_idx",
+        "saved_rows",
+        "pipeline_runs",
+        "serialized_bytes",
+        "shard_size",
+        "resume_boundary",
+        "shard_count",
+        "stages",
+        "total_images",
+    }
+    assert not qualification_root.exists()
+    assert pipeline.HfApi is original_hf_api
+    assert pipeline.load_dataset is original_load_dataset
+    assert pipeline.prepare_media is original_prepare_media
+    assert pipeline._preprocess_safe is original_preprocess_safe
+    assert pipeline._encode_preprocessed_safe is original_encode_preprocessed_safe
+    assert pipeline.upload_shard_batched is original_upload_shard
+    assert pipeline.upload_config_and_readme is original_upload_manifest

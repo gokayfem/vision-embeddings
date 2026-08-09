@@ -24,8 +24,8 @@ import time
 import uuid
 from collections.abc import Iterable, Mapping
 from itertools import islice
-from pathlib import Path
-from typing import Any
+from pathlib import Path, PurePosixPath
+from typing import Any, BinaryIO
 
 _REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
 if str(_REPOSITORY_ROOT) not in sys.path:
@@ -34,6 +34,9 @@ if str(_REPOSITORY_ROOT) not in sys.path:
 _SCHEMA_VERSION = 2
 _CHILD_ENV = "VISION_EMBEDDINGS_MODEL_LAB_CHILD"
 _RUN_ID_ENV = "VISION_EMBEDDINGS_MODEL_LAB_RUN_ID"
+
+_PIPELINE_CHECK_DATASET_ID = "local/vision-embeddings-pipeline-check"
+_PIPELINE_CHECK_REVISION = "0" * 40
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -63,6 +66,20 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--no-compile", action="store_true")
     parser.add_argument("--no-batch-check", action="store_true")
     parser.add_argument(
+        "--pipeline-check",
+        action="store_true",
+        help=(
+            "exercise process_dataset against a temporary local sink after "
+            "encoder measurements; requires at least two selected media items"
+        ),
+    )
+    parser.add_argument(
+        "--pipeline-shard-size",
+        type=int,
+        default=8,
+        help="rows per local qualification shard (default: 8)",
+    )
+    parser.add_argument(
         "--output", type=Path, default=Path("benchmarks/results/model-lab.json")
     )
     parser.add_argument(
@@ -86,6 +103,8 @@ def _validate_args(parser: argparse.ArgumentParser, args: argparse.Namespace) ->
         parser.error("samples and rounds must be positive; warmup cannot be negative")
     if args.batch_size < 0 or args.frames < 0:
         parser.error("batch-size and frames cannot be negative")
+    if args.pipeline_shard_size < 1:
+        parser.error("--pipeline-shard-size must be positive")
 
 
 def _cache_environment(root: Path, run_id: str) -> dict[str, str]:
@@ -242,6 +261,418 @@ def _source_record(
             for path in raw_values
         ],
     }
+
+
+def _read_commit_input(source: str | os.PathLike[str] | BinaryIO) -> bytes:
+    if isinstance(source, (str, os.PathLike)):
+        return Path(source).read_bytes()
+    position: int | None = None
+    try:
+        position = source.tell()
+        source.seek(0)
+    except (AttributeError, OSError):
+        position = None
+    payload = source.read()
+    if position is not None:
+        try:
+            source.seek(position)
+        except (AttributeError, OSError):
+            pass
+    if not isinstance(payload, (bytes, bytearray, memoryview)):
+        raise TypeError("local sink commit input must be binary")
+    return bytes(payload)
+
+
+class _LocalHfApiSink:
+    """Minimal HfApi-compatible commit sink backed by a temporary directory."""
+
+    def __init__(self, root: Path) -> None:
+        root.mkdir(parents=True)
+        self.root = root.resolve()
+        self.commits: list[tuple[str, ...]] = []
+        self.upload_file_calls = 0
+        self.commit_seconds = 0.0
+        self.commit_bytes = 0
+
+    def _destination(self, path_in_repo: str) -> Path:
+        relative = PurePosixPath(path_in_repo)
+        if (
+            relative.is_absolute()
+            or ".." in relative.parts
+            or "\\" in path_in_repo
+            or ":" in path_in_repo
+        ):
+            raise ValueError("local sink path must stay inside its repository")
+        destination = self.root.joinpath(*relative.parts).resolve()
+        if not destination.is_relative_to(self.root):
+            raise ValueError("local sink path must stay inside its repository")
+        return destination
+
+    def create_repo(self, repo_id: str, **kwargs: object) -> None:
+        if kwargs.get("repo_type") != "dataset" or not repo_id:
+            raise ValueError("pipeline check only supports a local dataset repository")
+
+    def list_repo_files(self, repo_id: str, **kwargs: object) -> list[str]:
+        if kwargs.get("repo_type") != "dataset" or not repo_id:
+            raise ValueError("invalid local repository listing")
+        return sorted(
+            path.relative_to(self.root).as_posix()
+            for path in self.root.rglob("*")
+            if path.is_file()
+        )
+
+    def hf_hub_download(
+        self,
+        repo_id: str,
+        filename: str,
+        **kwargs: object,
+    ) -> str:
+        if kwargs.get("repo_type") != "dataset" or not repo_id:
+            raise ValueError("invalid local repository download")
+        path = self._destination(filename)
+        if not path.is_file():
+            raise FileNotFoundError(filename)
+        return str(path)
+
+    def create_commit(
+        self,
+        *,
+        repo_id: str,
+        repo_type: str,
+        operations: Iterable[object],
+        commit_message: str,
+        **kwargs: object,
+    ) -> dict[str, str]:
+        if repo_type != "dataset" or not repo_id or not commit_message:
+            raise ValueError("invalid local commit")
+        started = time.perf_counter()
+        snapshots: list[tuple[str, bytes]] = []
+        for operation in operations:
+            path_in_repo = getattr(operation, "path_in_repo", None)
+            source = getattr(operation, "path_or_fileobj", None)
+            if not isinstance(path_in_repo, str) or source is None:
+                raise TypeError("unsupported local commit operation")
+            snapshots.append((path_in_repo, _read_commit_input(source)))
+        if not snapshots:
+            raise ValueError("local commits cannot be empty")
+
+        for path_in_repo, payload in snapshots:
+            destination = self._destination(path_in_repo)
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            temporary = destination.with_suffix(
+                f"{destination.suffix}.{os.getpid()}.tmp"
+            )
+            temporary.write_bytes(payload)
+            temporary.replace(destination)
+        self.commits.append(tuple(path for path, _ in snapshots))
+        self.commit_seconds += time.perf_counter() - started
+        self.commit_bytes += sum(len(payload) for _, payload in snapshots)
+        return {"commit_message": commit_message}
+
+    def upload_file(self, **kwargs: object) -> None:
+        self.upload_file_calls += 1
+        raise AssertionError("pipeline check forbids per-file or network upload")
+
+
+def _validate_pipeline_artifacts(
+    sink: _LocalHfApiSink,
+    working: Path,
+    *,
+    expected_rows: int,
+    encoder_config: Any,
+) -> dict[str, object]:
+    from safetensors import safe_open
+
+    manifest_path = sink.root / "config.json"
+    readme_path = sink.root / "README.md"
+    if not manifest_path.is_file() or not readme_path.is_file():
+        raise RuntimeError("pipeline check did not generate its manifest pair")
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if not isinstance(manifest, dict):
+        raise RuntimeError("pipeline check manifest is not an object")
+
+    shard_count = manifest.get("total_shards")
+    if not isinstance(shard_count, int) or isinstance(shard_count, bool):
+        raise RuntimeError("pipeline check manifest has an invalid shard count")
+    expected_commits: list[set[str]] = []
+    global_indices: list[int] = []
+    sample_indices: list[int] = []
+    item_indices: list[int] = []
+    serialized_bytes = 0
+    tensor_rows = 0
+    metadata_rows = 0
+    for shard_idx in range(shard_count):
+        base = f"shard_{shard_idx:06d}"
+        tensor_name = f"shards/{base}.safetensors"
+        metadata_name = f"shards/{base}.json"
+        expected_commits.append({tensor_name, metadata_name})
+        tensor_path = sink.root / tensor_name
+        metadata_path = sink.root / metadata_name
+        if not tensor_path.is_file() or not metadata_path.is_file():
+            raise RuntimeError("pipeline check found an incomplete shard pair")
+        serialized_bytes += tensor_path.stat().st_size + metadata_path.stat().st_size
+
+        metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+        if not isinstance(metadata, list) or not metadata:
+            raise RuntimeError("pipeline check found invalid shard metadata")
+        metadata_rows += len(metadata)
+        for row in metadata:
+            if not isinstance(row, dict):
+                raise RuntimeError("pipeline check metadata row is not an object")
+            index = row.get("global_idx")
+            sample_index = row.get("sample_idx")
+            item_index = row.get("image_idx", row.get("video_idx"))
+            if any(
+                not isinstance(value, int) or isinstance(value, bool)
+                for value in (index, sample_index, item_index)
+            ):
+                raise RuntimeError("pipeline check metadata cursor is invalid")
+            global_indices.append(index)
+            sample_indices.append(sample_index)
+            item_indices.append(item_index)
+
+        with safe_open(str(tensor_path), framework="pt", device="cpu") as tensors:
+            if set(tensors.keys()) != {"embeddings"}:
+                raise RuntimeError("pipeline check safetensors keys are invalid")
+            shape = tuple(tensors.get_slice("embeddings").get_shape())
+        if shape != (
+            len(metadata),
+            encoder_config.num_tokens,
+            encoder_config.embed_dim,
+        ):
+            raise RuntimeError("pipeline check tensor shape disagrees with metadata")
+        tensor_rows += shape[0]
+
+    shard_commits = [
+        set(commit)
+        for commit in sink.commits
+        if any(path.startswith("shards/") for path in commit)
+    ]
+    if shard_commits != expected_commits:
+        raise RuntimeError("pipeline check shard pairs were not committed atomically")
+    if not sink.commits or set(sink.commits[-1]) != {"config.json", "README.md"}:
+        raise RuntimeError("pipeline check manifest pair was not committed atomically")
+    if sink.upload_file_calls:
+        raise RuntimeError("pipeline check attempted a per-file upload")
+    if (
+        global_indices != list(range(expected_rows))
+        or sample_indices != list(range(expected_rows))
+        or item_indices != [0] * expected_rows
+    ):
+        raise RuntimeError("pipeline check metadata is not globally ordered")
+    if tensor_rows != expected_rows or metadata_rows != expected_rows:
+        raise RuntimeError("pipeline check saved row count is not exact")
+    if (
+        manifest.get("total_images") != expected_rows
+        or manifest.get("next_global_idx") != expected_rows
+        or manifest.get("total_shards") != len(expected_commits)
+    ):
+        raise RuntimeError("pipeline check manifest counters are inconsistent")
+    if manifest.get("dataset") != _PIPELINE_CHECK_DATASET_ID:
+        raise RuntimeError("pipeline check manifest lost its local dataset identity")
+    if serialized_bytes <= 0:
+        raise RuntimeError("pipeline check produced no serialized shard bytes")
+    if any(path.is_file() for path in working.rglob("*")):
+        raise RuntimeError("pipeline check did not delete local staging files")
+
+    return {
+        "shard_count": shard_count,
+        "serialized_bytes": serialized_bytes,
+        "total_images": manifest["total_images"],
+        "next_global_idx": manifest["next_global_idx"],
+        "saved_rows": metadata_rows,
+        "invariants": {
+            "atomic_shard_commits": True,
+            "paired_shard_files": True,
+            "ordered_metadata": True,
+            "manifest_counters": True,
+            "safetensors_shapes": True,
+            "exact_saved_rows": True,
+            "local_staging_deleted": True,
+        },
+        "local_commit_count": len(sink.commits),
+        "local_commit_seconds": sink.commit_seconds,
+        "local_commit_bytes": sink.commit_bytes,
+    }
+
+
+def _run_pipeline_check(
+    encoder: Any,
+    media: list[object],
+    encoder_config: Any,
+    args: argparse.Namespace,
+) -> dict[str, object]:
+    if len(media) < 2:
+        raise ValueError("--pipeline-check requires at least two media items")
+    from threading import Lock
+
+    from PIL import Image
+
+    from vision_embeddings import pipeline
+    from vision_embeddings.config import DatasetConfig
+    from vision_embeddings.media import VideoFrames
+
+    media_by_id = {id(item): item for item in media}
+    column = "qualification_media"
+    dataset_config = DatasetConfig(
+        hf_id=_PIPELINE_CHECK_DATASET_ID,
+        image_column=column,
+        split="qualification",
+        subset="pinned-local-stream",
+        revision=_PIPELINE_CHECK_REVISION,
+        media_type=args.media_type,
+        video_column=column if args.media_type == "video" else "",
+    )
+    rows = [{column: item} for item in media]
+
+    def local_load_dataset(
+        dataset_id: str, **kwargs: object
+    ) -> list[dict[str, object]]:
+        expected = {
+            "name": dataset_config.subset,
+            "split": dataset_config.split,
+            "streaming": True,
+            "revision": dataset_config.revision,
+            "trust_remote_code": False,
+        }
+        if dataset_id != dataset_config.hf_id or kwargs != expected:
+            raise RuntimeError("pipeline check received an unexpected stream identity")
+        return rows
+
+    original_hf_api = pipeline.HfApi
+    original_load_dataset = pipeline.load_dataset
+    original_prepare_media = pipeline.prepare_media
+    original_preprocess_safe = pipeline._preprocess_safe
+    original_encode_preprocessed_safe = pipeline._encode_preprocessed_safe
+    original_upload_shard = pipeline.upload_shard_batched
+    original_upload_manifest = pipeline.upload_config_and_readme
+
+    def local_prepare_media(
+        value: object,
+        media_type: str,
+        target_frames: int,
+        **kwargs: object,
+    ) -> object:
+        materialized = media_by_id.get(id(value))
+        if materialized is not value or media_type != dataset_config.media_type:
+            raise RuntimeError("pipeline check attempted to replace its real media")
+        if isinstance(materialized, Image.Image):
+            return materialized.copy()
+        if isinstance(materialized, VideoFrames):
+            return VideoFrames(frames=[frame.copy() for frame in materialized.frames])
+        raise TypeError(
+            f"pipeline check cannot clone {type(materialized).__name__} media"
+        )
+
+    stage_lock = Lock()
+    stage_seconds = {
+        "preprocess": 0.0,
+        "encode": 0.0,
+        "shard_persist": 0.0,
+        "manifest_persist": 0.0,
+    }
+    stage_calls = dict.fromkeys(stage_seconds, 0)
+
+    def measure_stage(name: str, callback: Any, *values: object, **kwargs: object):
+        started = time.perf_counter()
+        try:
+            return callback(*values, **kwargs)
+        finally:
+            duration = time.perf_counter() - started
+            with stage_lock:
+                stage_seconds[name] += duration
+                stage_calls[name] += 1
+
+    def timed_preprocess(*values: object, **kwargs: object):
+        return measure_stage("preprocess", original_preprocess_safe, *values, **kwargs)
+
+    def timed_encode(*values: object, **kwargs: object):
+        return measure_stage(
+            "encode", original_encode_preprocessed_safe, *values, **kwargs
+        )
+
+    def timed_upload_shard(*values: object, **kwargs: object):
+        return measure_stage("shard_persist", original_upload_shard, *values, **kwargs)
+
+    def timed_upload_manifest(*values: object, **kwargs: object):
+        return measure_stage(
+            "manifest_persist", original_upload_manifest, *values, **kwargs
+        )
+
+    scorecard: dict[str, object] | None = None
+    pipeline_batch_size = args.batch_size or min(32, len(media))
+    resume_boundary = max(1, len(media) // 2)
+    run_limits = (resume_boundary, 0)
+    root = Path(tempfile.mkdtemp(prefix="vision-embeddings-pipeline-check-"))
+    try:
+        sink = _LocalHfApiSink(root / "sink")
+        working = root / "working"
+        pipeline.HfApi = lambda token=None: sink
+        pipeline.load_dataset = local_load_dataset
+        pipeline.prepare_media = local_prepare_media
+        pipeline._preprocess_safe = timed_preprocess
+        pipeline._encode_preprocessed_safe = timed_encode
+        pipeline.upload_shard_batched = timed_upload_shard
+        pipeline.upload_config_and_readme = timed_upload_manifest
+        started = time.perf_counter()
+        for max_images in run_limits:
+            pipeline.process_dataset(
+                encoder,
+                dataset_config,
+                encoder_config,
+                dataset_name="pipeline-check",
+                repo_id="local/pipeline-check",
+                output_dir=str(working),
+                shard_size=args.pipeline_shard_size,
+                batch_size=pipeline_batch_size,
+                max_images=max_images,
+                save_mode="tokens",
+                delete_local=True,
+                num_prep_workers=max(1, min(2, len(media))),
+                video_backend=args.video_backend,
+            )
+        elapsed = time.perf_counter() - started
+        scorecard = _validate_pipeline_artifacts(
+            sink,
+            working,
+            expected_rows=len(media),
+            encoder_config=encoder_config,
+        )
+        scorecard.update(
+            {
+                "contract_status": "passed",
+                "elapsed_seconds": elapsed,
+                "pipeline_runs": len(run_limits),
+                "resume_boundary": resume_boundary,
+                "items_per_second": len(media) / max(elapsed, 1e-12),
+                "batch_size": pipeline_batch_size,
+                "shard_size": args.pipeline_shard_size,
+                "stages": {
+                    name: {"calls": stage_calls[name], "seconds": stage_seconds[name]}
+                    for name in stage_seconds
+                },
+            }
+        )
+    finally:
+        pipeline.HfApi = original_hf_api
+        pipeline.load_dataset = original_load_dataset
+        pipeline.prepare_media = original_prepare_media
+        pipeline._preprocess_safe = original_preprocess_safe
+        pipeline._encode_preprocessed_safe = original_encode_preprocessed_safe
+        pipeline.upload_shard_batched = original_upload_shard
+        pipeline.upload_config_and_readme = original_upload_manifest
+        shutil.rmtree(root, ignore_errors=False)
+
+    if root.exists():
+        raise RuntimeError("pipeline check workspace was not deleted")
+    if scorecard is None:
+        raise RuntimeError("pipeline check did not produce a scorecard")
+    invariants = scorecard["invariants"]
+    if not isinstance(invariants, dict):
+        raise RuntimeError("pipeline check produced invalid invariants")
+    invariants["qualification_workspace_deleted"] = True
+    invariants["resumed_without_duplicates"] = True
+    return scorecard
 
 
 def _sync(torch: Any, device: Any) -> None:
@@ -442,6 +873,15 @@ def _run_child(args: argparse.Namespace) -> int:
                 batch_check_cosine,
                 batch_check_relative_l2,
             ) = _validate_batch_consistency(encoder, media, output, torch)
+        peak_vram_mib = (
+            torch.cuda.max_memory_allocated(device) / (1024 * 1024)
+            if device.type == "cuda"
+            else 0.0
+        )
+
+        pipeline_check = None
+        if args.pipeline_check:
+            pipeline_check = _run_pipeline_check(encoder, media, config, args)
 
         loader_identity = {
             key: value
@@ -469,6 +909,7 @@ def _run_child(args: argparse.Namespace) -> int:
             "device": str(device),
             "dtype": args.dtype,
             "compile_model": not args.no_compile,
+            "compile_effective": bool(getattr(encoder, "_compiled", False)),
             "rounds": args.rounds,
             "warmup": args.warmup,
             "model_load_seconds": load_seconds,
@@ -485,14 +926,12 @@ def _run_child(args: argparse.Namespace) -> int:
             "batch_check_max_abs": batch_check_max_abs,
             "batch_check_cosine": batch_check_cosine,
             "batch_check_relative_l2": batch_check_relative_l2,
-            "peak_vram_mib": (
-                torch.cuda.max_memory_allocated(device) / (1024 * 1024)
-                if device.type == "cuda"
-                else 0.0
-            ),
+            "peak_vram_mib": peak_vram_mib,
             "cache_policy": "isolated-parent-owned-delete-after-run",
             "cache_deleted": False,
         }
+        if pipeline_check is not None:
+            result["pipeline_check"] = pipeline_check
         _persist_result(args.output.resolve(), result)
         print(json.dumps(result, indent=2))
         return 0
