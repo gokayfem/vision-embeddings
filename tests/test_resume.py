@@ -11,6 +11,7 @@ from PIL import Image
 
 from vision_embeddings import pipeline
 from vision_embeddings.config import DatasetConfig, EncoderConfig
+from vision_embeddings.version import __version__
 
 
 @dataclass
@@ -615,6 +616,7 @@ def test_final_manifest_persists_image_media_contract(
     assert manifest["encoder_config"]["frames_per_clip"] == 1
     assert manifest["encoder_runtime"]["implementation"].endswith("._FakeEncoder")
     assert manifest["encoder_runtime"]["compiled"] is False
+    assert manifest["encoder_runtime"]["libraries"]["vision-embeddings"] == __version__
 
 
 def test_resume_rejects_encoder_alias_with_different_preprocessing(

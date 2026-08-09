@@ -31,6 +31,7 @@ from .batch_upload import upload_config_and_readme, upload_shard_batched
 from .config import DatasetConfig, EncoderConfig
 from .encoders.base import BaseEncoder
 from .media import MediaInput, prepare_media
+from .version import __version__
 
 logger = logging.getLogger(__name__)
 
@@ -349,7 +350,10 @@ def _encoder_runtime_contract(encoder: BaseEncoder) -> dict[str, object]:
     contract["compiled"] = bool(getattr(encoder, "_compiled", False))
     if precision:
         contract["precision"] = precision
-    libraries: dict[str, str] = {"torch": torch.__version__}
+    libraries: dict[str, str] = {
+        "torch": torch.__version__,
+        "vision-embeddings": __version__,
+    }
     distributions = [
         "transformers",
         "datasets",
@@ -707,6 +711,7 @@ def process_dataset(
         streaming=True,
         revision=dataset_config.revision or None,
         trust_remote_code=dataset_config.trust_remote_code,
+        token=hf_token,
     )
     ds = _configure_dataset_stream(ds, dataset_config)
 

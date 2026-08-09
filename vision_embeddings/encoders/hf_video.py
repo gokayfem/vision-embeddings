@@ -4,6 +4,7 @@ stride-zero repeated-frame still-image clips."""
 from __future__ import annotations
 
 import logging
+import os
 
 import numpy as np
 import torch
@@ -69,8 +70,14 @@ class HFVideoEncoder(BaseEncoder):
         config: EncoderConfig,
         device: str = "cuda",
         dtype: torch.dtype = torch.float16,
-        compile_model: bool = True,
+        compile_model: bool = False,
+        cache_dir: str | os.PathLike[str] | None = None,
+        force_download: bool = False,
+        local_files_only: bool = False,
+        token: str | bool | None = None,
     ) -> None:
+        super().__init__(config)
+
         from transformers import AutoModel, AutoVideoProcessor
 
         self.model_id = config.model_id
@@ -92,6 +99,10 @@ class HFVideoEncoder(BaseEncoder):
             revision=revision,
             trust_remote_code=config.trust_remote_code,
             code_revision=code_revision,
+            cache_dir=cache_dir,
+            force_download=force_download,
+            local_files_only=local_files_only,
+            token=token,
         )
         self.model = (
             AutoModel.from_pretrained(
@@ -100,6 +111,10 @@ class HFVideoEncoder(BaseEncoder):
                 trust_remote_code=config.trust_remote_code,
                 code_revision=code_revision,
                 dtype=self._dtype,
+                cache_dir=cache_dir,
+                force_download=force_download,
+                local_files_only=local_files_only,
+                token=token,
             )
             .to(self._device)
             .eval()

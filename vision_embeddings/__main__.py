@@ -4,13 +4,53 @@ from __future__ import annotations
 
 import argparse
 import os
+from typing import Any
 
-import torch
+from .version import __version__
 
-from .auto_batch import find_optimal_batch_size
-from .datasets import CAULDRON_SUBSETS, get_dataset, list_datasets
-from .encoders import create_encoder, get_encoder_config, list_encoders
-from .pipeline import process_dataset
+CAULDRON_SUBSETS: tuple[str, ...] | list[str] | None = None
+
+
+def find_optimal_batch_size(*args: Any, **kwargs: Any) -> int:
+    from .auto_batch import find_optimal_batch_size as implementation
+
+    return implementation(*args, **kwargs)
+
+
+def get_dataset(*args: Any, **kwargs: Any) -> Any:
+    from .datasets import get_dataset as implementation
+
+    return implementation(*args, **kwargs)
+
+
+def list_datasets() -> list[str]:
+    from .datasets import list_datasets as implementation
+
+    return implementation()
+
+
+def create_encoder(*args: Any, **kwargs: Any) -> Any:
+    from .encoders import create_encoder as implementation
+
+    return implementation(*args, **kwargs)
+
+
+def get_encoder_config(*args: Any, **kwargs: Any) -> Any:
+    from .encoders import get_encoder_config as implementation
+
+    return implementation(*args, **kwargs)
+
+
+def list_encoders() -> list[str]:
+    from .encoders import list_encoders as implementation
+
+    return implementation()
+
+
+def process_dataset(*args: Any, **kwargs: Any) -> None:
+    from .pipeline import process_dataset as implementation
+
+    implementation(*args, **kwargs)
 
 
 def main() -> None:
@@ -18,10 +58,14 @@ def main() -> None:
         description="Cache vision/video encoder embeddings for VLM datasets",
     )
     parser.add_argument(
+        "--version",
+        action="version",
+        version=f"vision-embeddings {__version__}",
+    )
+    parser.add_argument(
         "--encoder",
         type=str,
         default="siglip2-so400m-384",
-        choices=list_encoders(),
         help="Encoder name (default: siglip2-so400m-384)",
     )
     parser.add_argument(
@@ -79,8 +123,6 @@ def main() -> None:
     parser.add_argument("--list-encoders", action="store_true")
 
     args = parser.parse_args()
-    hf_token = os.environ.get("HF_TOKEN")
-
     if args.list_datasets:
         for d in list_datasets():
             print(d)
@@ -90,6 +132,15 @@ def main() -> None:
             c = get_encoder_config(name)
             print(f"  {name:25s}  {c.model_id}  [{c.loader}]")
         return
+    available_encoders = list_encoders()
+    if args.encoder not in available_encoders:
+        choices = ", ".join(repr(name) for name in available_encoders)
+        parser.error(
+            f"argument --encoder: invalid choice: {args.encoder!r} "
+            f"(choose from {choices})"
+        )
+    hf_token = os.environ.get("HF_TOKEN")
+
     if not args.datasets:
         parser.error("--datasets is required unless using a listing mode")
     if not args.hf_org:
@@ -116,11 +167,17 @@ def main() -> None:
     if args.datasets == "all":
         ds_names = list_datasets()
     elif args.datasets == "cauldron_all":
-        ds_names = [f"the_cauldron__{s}" for s in CAULDRON_SUBSETS]
+        subsets = CAULDRON_SUBSETS
+        if subsets is None:
+            from .datasets import CAULDRON_SUBSETS as subsets
+
+        ds_names = [f"the_cauldron__{s}" for s in subsets]
     elif args.datasets == "standard":
         ds_names = standard
     else:
         ds_names = [d.strip() for d in args.datasets.split(",")]
+
+    import torch
 
     dtype = torch.float16 if args.dtype == "float16" else torch.bfloat16
     enc_config = get_encoder_config(args.encoder)

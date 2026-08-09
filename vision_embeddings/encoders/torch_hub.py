@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import os
 import re
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 from typing import Any
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 import numpy as np
 import torch
@@ -64,7 +65,10 @@ def _versioned_checkpoint_name(url: str) -> str:
         raise ValueError(
             "torch_hub checkpoints require an HTTPS URL with one versionId"
         )
-    path = PurePosixPath(parsed.path)
+    filename = PurePosixPath(unquote(parsed.path)).name
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", filename):
+        raise ValueError("torch_hub checkpoint URL must end in a safe filename")
+    path = PurePosixPath(filename)
     version_digest = hashlib.sha256(versions[0].encode()).hexdigest()[:16]
     return f"{path.stem}-{version_digest}{path.suffix}"
 
@@ -77,8 +81,18 @@ class TorchHubEncoder(BaseEncoder):
         config: EncoderConfig,
         device: str = "cuda",
         dtype: torch.dtype = torch.float16,
-        compile_model: bool = True,
+        compile_model: bool = False,
+        cache_dir: str | os.PathLike[str] | None = None,
+        force_download: bool = False,
+        local_files_only: bool = False,
+        token: str | bool | None = None,
     ) -> None:
+        super().__init__(config)
+        if local_files_only:
+            raise ValueError(
+                "local_files_only=True is unsupported for torch_hub GitHub loading"
+            )
+
         self.model_id = config.model_id
         self.embed_dim = config.embed_dim
         self.num_tokens = config.num_tokens
@@ -95,17 +109,33 @@ class TorchHubEncoder(BaseEncoder):
             "pretrained": False,
             "trust_repo": True,
             "skip_validation": True,
+            "force_reload": force_download,
         }
 
         model = torch.hub.load(config.hub_repo, config.hub_name, **hub_kw)
         if isinstance(model, tuple):
             model = model[0]
+        checkpoint_kw: dict[str, Any] = {}
+        checkpoint_dir: Path | None = None
+        if cache_dir is not None:
+            checkpoint_dir = Path(cache_dir) / "checkpoints"
+            checkpoint_dir.mkdir(parents=True, exist_ok=True)
+            checkpoint_kw["model_dir"] = os.fspath(checkpoint_dir)
+        elif force_download:
+            checkpoint_dir = Path(torch.hub.get_dir()) / "checkpoints"
+        if force_download and checkpoint_dir is not None:
+            resolved_checkpoint_dir = checkpoint_dir.resolve()
+            eviction_target = (checkpoint_dir / checkpoint_name).resolve()
+            if not eviction_target.is_relative_to(resolved_checkpoint_dir):
+                raise ValueError("checkpoint cache path escaped its directory")
+            eviction_target.unlink(missing_ok=True)
 
         state = torch.hub.load_state_dict_from_url(
             config.ckpt_url,
             map_location="cpu",
             weights_only=True,
             file_name=checkpoint_name,
+            **checkpoint_kw,
         )
         enc_sd = _clean_state_dict(state[config.encoder_key])
         msg = model.load_state_dict(enc_sd, strict=False)

@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import os
+
 import torch
 
 from ..config import EncoderConfig
+from .auto import _REGISTRY, AutoVisionEncoder, _is_builtin_preset
 from .base import BaseEncoder
-from .defaults import DEFAULT_ENCODERS
 from .hf_video import HFVideoEncoder
 from .hf_vision import HFVisionEncoder
 from .qwen35 import Qwen35Encoder
@@ -14,6 +16,7 @@ from .timm_vision import TimmVisionEncoder
 from .torch_hub import TorchHubEncoder
 
 __all__ = [
+    "AutoVisionEncoder",
     "BaseEncoder",
     "HFVideoEncoder",
     "HFVisionEncoder",
@@ -25,16 +28,6 @@ __all__ = [
     "list_encoders",
     "register_encoder",
 ]
-
-_REGISTRY: dict[str, EncoderConfig] = {**DEFAULT_ENCODERS}
-
-_LOADER_MAP: dict[str, type[BaseEncoder]] = {
-    "hf_vision": HFVisionEncoder,
-    "hf_video": HFVideoEncoder,
-    "torch_hub": TorchHubEncoder,
-    "qwen35": Qwen35Encoder,
-    "timm": TimmVisionEncoder,
-}
 
 
 def register_encoder(name: str, config: EncoderConfig) -> None:
@@ -63,25 +56,23 @@ def create_encoder(
     dtype: torch.dtype = torch.float16,
     compile_model: bool = False,
     use_dali: bool = False,
+    trust_remote_code: bool = False,
+    cache_dir: str | os.PathLike[str] | None = None,
+    force_download: bool = False,
+    local_files_only: bool = False,
+    token: str | bool | None = None,
 ) -> BaseEncoder:
     """Instantiate an encoder by registry name."""
     config = get_encoder_config(name)
-    cls = _LOADER_MAP.get(config.loader)
-    if cls is None:
-        raise ValueError(
-            f"No loader for '{config.loader}'. Available: {list(_LOADER_MAP.keys())}"
-        )
-    if torch.device(device).type == "cuda":
-        torch.backends.cuda.matmul.allow_tf32 = True
-        torch.backends.cudnn.allow_tf32 = True
-        torch.backends.cudnn.benchmark = True
-        torch.set_float32_matmul_precision("high")
-    kwargs: dict[str, object] = {
-        "device": device,
-        "dtype": dtype,
-        "compile_model": compile_model,
-    }
-    # Only HFVisionEncoder supports DALI
-    if use_dali and cls is HFVisionEncoder:
-        kwargs["use_dali"] = True
-    return cls(config, **kwargs)
+    return AutoVisionEncoder.from_config(
+        config,
+        device=device,
+        dtype=dtype,
+        compile_model=compile_model,
+        use_dali=use_dali,
+        trust_remote_code=trust_remote_code or _is_builtin_preset(name, config),
+        cache_dir=cache_dir,
+        force_download=force_download,
+        local_files_only=local_files_only,
+        token=token,
+    )

@@ -1,12 +1,15 @@
 from __future__ import annotations
 
+import inspect
 from dataclasses import FrozenInstanceError
+from pathlib import Path
 
 import pytest
 import torch
 
 import vision_embeddings.datasets as datasets_module
 import vision_embeddings.encoders as encoders_module
+import vision_embeddings.encoders.auto as auto_module
 from vision_embeddings import (
     CAULDRON_SUBSETS,
     DatasetConfig,
@@ -23,18 +26,26 @@ from vision_embeddings import (
     register_dataset,
     register_encoder,
 )
+from vision_embeddings.encoders import (
+    AutoVisionEncoder,
+    BaseEncoder,
+    TimmVisionEncoder,
+)
 
 
 @pytest.fixture(autouse=True)
 def restore_registries() -> None:
     """Keep registration tests isolated from each other and the test process."""
     encoder_registry = dict(encoders_module._REGISTRY)
+    loader_registry = dict(auto_module._LOADER_MAP)
     dataset_registry = dict(datasets_module._REGISTRY)
     try:
         yield
     finally:
         encoders_module._REGISTRY.clear()
         encoders_module._REGISTRY.update(encoder_registry)
+        auto_module._LOADER_MAP.clear()
+        auto_module._LOADER_MAP.update(loader_registry)
         datasets_module._REGISTRY.clear()
         datasets_module._REGISTRY.update(dataset_registry)
 
@@ -263,11 +274,29 @@ def test_encoder_config_rejects_unsafe_or_impossible_contracts() -> None:
 
 
 @pytest.mark.parametrize(
+    "encoder_type",
+    [
+        HFVisionEncoder,
+        HFVideoEncoder,
+        TorchHubEncoder,
+        Qwen35Encoder,
+        TimmVisionEncoder,
+    ],
+)
+def test_compile_model_is_opt_in_for_every_public_encoder(
+    encoder_type: type[BaseEncoder],
+) -> None:
+    assert inspect.signature(encoder_type).parameters["compile_model"].default is False
+
+
+@pytest.mark.parametrize(
     ("loader", "expected_type", "expects_dali"),
     [
         ("hf_vision", HFVisionEncoder, True),
         ("hf_video", HFVideoEncoder, False),
         ("torch_hub", TorchHubEncoder, False),
+        ("qwen35", Qwen35Encoder, False),
+        ("timm", TimmVisionEncoder, False),
     ],
 )
 def test_factory_dispatches_loader_and_only_applies_dali_to_vision(
@@ -280,8 +309,15 @@ def test_factory_dispatches_loader_and_only_applies_dali_to_vision(
 
     def record_init(instance: object, config: EncoderConfig, **kwargs: object) -> None:
         calls.append((type(instance), config, kwargs))
+        BaseEncoder.__init__(instance, config)  # type: ignore[arg-type]
 
-    for encoder_type in (HFVisionEncoder, HFVideoEncoder, TorchHubEncoder):
+    for encoder_type in (
+        HFVisionEncoder,
+        HFVideoEncoder,
+        TorchHubEncoder,
+        Qwen35Encoder,
+        TimmVisionEncoder,
+    ):
         monkeypatch.setattr(encoder_type, "__init__", record_init)
 
     config = EncoderConfig(
@@ -299,9 +335,11 @@ def test_factory_dispatches_loader_and_only_applies_dali_to_vision(
         dtype=torch.float32,
         compile_model=True,
         use_dali=True,
+        trust_remote_code=loader == "torch_hub",
     )
 
     assert isinstance(encoder, expected_type)
+    assert encoder.config is config
     assert calls == [
         (
             expected_type,
@@ -324,7 +362,13 @@ def test_factory_omits_disabled_dali_argument(
     def record_init(instance: object, config: EncoderConfig, **kwargs: object) -> None:
         calls.append(kwargs)
 
-    for encoder_type in (HFVisionEncoder, HFVideoEncoder, TorchHubEncoder):
+    for encoder_type in (
+        HFVisionEncoder,
+        HFVideoEncoder,
+        TorchHubEncoder,
+        Qwen35Encoder,
+        TimmVisionEncoder,
+    ):
         monkeypatch.setattr(encoder_type, "__init__", record_init)
     config = EncoderConfig(
         model_id="local/vision",
@@ -382,3 +426,252 @@ def test_factory_rejects_config_with_unknown_loader() -> None:
     assert "hf_vision" in message
     assert "hf_video" in message
     assert "torch_hub" in message
+
+
+class _CustomEncoder(BaseEncoder):
+    def __init__(self, config: EncoderConfig, **kwargs: object) -> None:
+        super().__init__(config)
+        self.kwargs = kwargs
+
+    def encode_batch(self, media: list[object]) -> torch.Tensor:
+        raise NotImplementedError
+
+
+def _custom_config(loader: str) -> EncoderConfig:
+    return EncoderConfig(
+        model_id=f"local/{loader}",
+        embed_dim=8,
+        num_tokens=4,
+        resolution=32,
+        loader=loader,
+    )
+
+
+class _CustomHFVisionEncoder(HFVisionEncoder):
+    def __init__(self, config: EncoderConfig, **kwargs: object) -> None:
+        BaseEncoder.__init__(self, config)
+        self.kwargs = kwargs
+
+
+def test_auto_from_pretrained_round_trips_a_local_descriptor(
+    tmp_path: Path,
+) -> None:
+    config = _custom_config("local-descriptor-loader")
+    AutoVisionEncoder.register("local-descriptor-loader", _CustomEncoder)
+    saved_path = config.save_pretrained(tmp_path)
+
+    encoder = AutoVisionEncoder.from_pretrained(tmp_path, device="cpu")
+
+    assert saved_path == tmp_path / EncoderConfig.config_name
+    assert type(encoder) is _CustomEncoder
+    assert encoder.config == config
+    assert encoder.config is not config
+    assert encoder.kwargs == {
+        "device": "cpu",
+        "dtype": torch.float16,
+        "compile_model": False,
+    }
+
+
+def test_auto_passes_dali_to_registered_hf_vision_subclasses() -> None:
+    config = _custom_config("custom-hf-vision")
+    AutoVisionEncoder.register("custom-hf-vision", _CustomHFVisionEncoder)
+
+    encoder = AutoVisionEncoder.from_config(config, device="cpu", use_dali=True)
+
+    assert type(encoder) is _CustomHFVisionEncoder
+    assert encoder.kwargs == {
+        "device": "cpu",
+        "dtype": torch.float16,
+        "compile_model": False,
+        "use_dali": True,
+    }
+
+
+def test_auto_encoder_is_not_directly_instantiable() -> None:
+    with pytest.raises(EnvironmentError, match="cannot be instantiated"):
+        AutoVisionEncoder()
+
+
+def test_auto_register_rejects_duplicate_loader_unless_allowed() -> None:
+    AutoVisionEncoder.register("custom-loader", _CustomEncoder)
+
+    with pytest.raises(ValueError, match="already registered"):
+        AutoVisionEncoder.register("custom-loader", _CustomEncoder)
+
+    AutoVisionEncoder.register("custom-loader", _CustomEncoder, exist_ok=True)
+    encoder = AutoVisionEncoder.from_config(
+        _custom_config("custom-loader"),
+        device="cpu",
+    )
+    assert type(encoder) is _CustomEncoder
+
+
+def test_custom_registry_remote_code_requires_explicit_consent() -> None:
+    config = EncoderConfig(
+        model_id="owner/custom-remote-code",
+        embed_dim=8,
+        num_tokens=4,
+        resolution=32,
+        loader="custom-loader",
+        revision="a" * 40,
+        trust_remote_code=True,
+        code_revision="b" * 40,
+    )
+    AutoVisionEncoder.register("custom-loader", _CustomEncoder)
+    register_encoder("custom-executable", config)
+
+    with pytest.raises(ValueError, match="trust_remote_code=True"):
+        AutoVisionEncoder.from_pretrained("custom-executable", device="cpu")
+    with pytest.raises(ValueError, match="trust_remote_code=True"):
+        create_encoder("custom-executable", device="cpu")
+
+    auto_encoder = AutoVisionEncoder.from_pretrained(
+        "custom-executable",
+        device="cpu",
+        trust_remote_code=True,
+    )
+    factory_encoder = create_encoder(
+        "custom-executable",
+        device="cpu",
+        trust_remote_code=True,
+    )
+
+    assert type(auto_encoder) is _CustomEncoder
+    assert type(factory_encoder) is _CustomEncoder
+
+
+def test_original_builtin_presets_retain_package_owned_remote_code_consent() -> None:
+    AutoVisionEncoder.register("hf_vision", _CustomEncoder, exist_ok=True)
+
+    auto_encoder = AutoVisionEncoder.from_pretrained(
+        "nomic-embed-vision-v1.5",
+        device="cpu",
+    )
+    factory_encoder = create_encoder(
+        "nomic-embed-vision-v1.5",
+        device="cpu",
+    )
+
+    assert type(auto_encoder) is _CustomEncoder
+    assert type(factory_encoder) is _CustomEncoder
+
+
+def test_auto_rejects_torch_hub_config_without_explicit_consent() -> None:
+    with pytest.raises(ValueError, match="trust_remote_code=True"):
+        AutoVisionEncoder.from_config(
+            _custom_config("torch_hub"),
+            device="cpu",
+        )
+
+
+def test_auto_pretrained_exact_registry_key_wins_without_descriptor_lookup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config = _custom_config("custom-loader")
+    AutoVisionEncoder.register("custom-loader", _CustomEncoder)
+    register_encoder("exact-preset", config)
+
+    def fail_descriptor_lookup(
+        cls: type[EncoderConfig], *args: object, **kwargs: object
+    ):
+        raise AssertionError("registered presets must not load a descriptor")
+
+    monkeypatch.setattr(
+        EncoderConfig,
+        "from_pretrained",
+        classmethod(fail_descriptor_lookup),
+    )
+
+    encoder = AutoVisionEncoder.from_pretrained(
+        "exact-preset",
+        config_revision="descriptor-branch",
+        device="cpu",
+        dtype=torch.float32,
+        compile_model=True,
+    )
+
+    assert type(encoder) is _CustomEncoder
+    assert encoder.config is config
+    assert encoder.kwargs == {
+        "device": "cpu",
+        "dtype": torch.float32,
+        "compile_model": True,
+    }
+
+
+def test_auto_pretrained_forwards_descriptor_and_model_load_options(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: object,
+) -> None:
+    config = _custom_config("custom-loader")
+    AutoVisionEncoder.register("custom-loader", _CustomEncoder)
+    calls: list[tuple[object, dict[str, object]]] = []
+
+    def load_descriptor(
+        cls: type[EncoderConfig],
+        source: object,
+        **kwargs: object,
+    ) -> EncoderConfig:
+        calls.append((source, kwargs))
+        return config
+
+    monkeypatch.setattr(
+        EncoderConfig,
+        "from_pretrained",
+        classmethod(load_descriptor),
+    )
+
+    local_encoder = AutoVisionEncoder.from_pretrained(tmp_path, device="cpu")
+    hub_encoder = AutoVisionEncoder.from_pretrained(
+        "owner/descriptor",
+        config_revision="descriptor-branch",
+        cache_dir=tmp_path,
+        force_download=True,
+        local_files_only=True,
+        token="token",
+        subfolder="nested",
+        trust_remote_code=True,
+        device="cpu",
+        dtype=torch.float32,
+        compile_model=True,
+        use_dali=True,
+    )
+
+    assert local_encoder.config is config
+    assert hub_encoder.config is config
+    assert calls == [
+        (
+            tmp_path,
+            {
+                "config_revision": None,
+                "cache_dir": None,
+                "force_download": False,
+                "local_files_only": False,
+                "token": None,
+                "subfolder": "",
+                "trust_remote_code": False,
+            },
+        ),
+        (
+            "owner/descriptor",
+            {
+                "config_revision": "descriptor-branch",
+                "cache_dir": tmp_path,
+                "force_download": True,
+                "local_files_only": True,
+                "token": "token",
+                "subfolder": "nested",
+                "trust_remote_code": True,
+            },
+        ),
+    ]
+    assert hub_encoder.kwargs == {
+        "device": "cpu",
+        "dtype": torch.float32,
+        "compile_model": True,
+        "cache_dir": tmp_path,
+        "force_download": True,
+        "local_files_only": True,
+        "token": "token",
+    }

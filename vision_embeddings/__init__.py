@@ -1,14 +1,38 @@
 """vision_embeddings — extract, cache, and upload vision encoder embeddings.
 
->>> from vision_embeddings import create_encoder, process_dataset, get_dataset
->>> encoder = create_encoder("siglip2-so400m-384")
+>>> from vision_embeddings import AutoVisionEncoder, get_dataset, process_dataset
+>>> encoder = AutoVisionEncoder.from_pretrained("siglip2-so400m-384")
 >>> process_dataset(encoder, get_dataset("textvqa"), ...)
 """
 
 from importlib import import_module
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+from .version import __version__ as __version__
+
+if TYPE_CHECKING:
+    from .auto_batch import find_optimal_batch_size as find_optimal_batch_size
+    from .config import DatasetConfig as DatasetConfig
+    from .config import EncoderConfig as EncoderConfig
+    from .datasets import CAULDRON_SUBSETS as CAULDRON_SUBSETS
+    from .datasets import get_dataset as get_dataset
+    from .datasets import list_datasets as list_datasets
+    from .datasets import register_dataset as register_dataset
+    from .encoders import AutoVisionEncoder as AutoVisionEncoder
+    from .encoders import BaseEncoder as BaseEncoder
+    from .encoders import HFVideoEncoder as HFVideoEncoder
+    from .encoders import HFVisionEncoder as HFVisionEncoder
+    from .encoders import Qwen35Encoder as Qwen35Encoder
+    from .encoders import TimmVisionEncoder as TimmVisionEncoder
+    from .encoders import TorchHubEncoder as TorchHubEncoder
+    from .encoders import create_encoder as create_encoder
+    from .encoders import get_encoder_config as get_encoder_config
+    from .encoders import list_encoders as list_encoders
+    from .encoders import register_encoder as register_encoder
+    from .pipeline import process_dataset as process_dataset
 
 _EXPORTS = {
+    "AutoVisionEncoder": (".encoders", "AutoVisionEncoder"),
     "CAULDRON_SUBSETS": (".datasets", "CAULDRON_SUBSETS"),
     "BaseEncoder": (".encoders", "BaseEncoder"),
     "DatasetConfig": (".config", "DatasetConfig"),
@@ -30,6 +54,7 @@ _EXPORTS = {
 }
 
 __all__ = [
+    "AutoVisionEncoder",
     "CAULDRON_SUBSETS",
     "BaseEncoder",
     "DatasetConfig",
@@ -48,6 +73,7 @@ __all__ = [
     "process_dataset",
     "register_dataset",
     "register_encoder",
+    "__version__",
 ]
 
 
@@ -63,4 +89,4 @@ def __getattr__(name: str) -> Any:
 
 
 def __dir__() -> list[str]:
-    return sorted((*globals(), *__all__))
+    return sorted({*globals(), *__all__})

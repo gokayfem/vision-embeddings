@@ -301,3 +301,19 @@ def test_processing_failure_returns_nonzero_exit(
         cli.main()
 
     assert exc_info.value.code == 1
+
+
+def test_version_is_standalone_and_does_not_load_encoder_registry(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def fail_registry_lookup() -> list[str]:
+        pytest.fail("list_encoders must not be called")
+
+    monkeypatch.setattr(cli, "list_encoders", fail_registry_lookup)
+    _set_argv(monkeypatch, "--version")
+
+    with pytest.raises(SystemExit) as exc_info:
+        cli.main()
+
+    assert exc_info.value.code == 0
+    assert capsys.readouterr().out == "vision-embeddings 0.1.0\n"

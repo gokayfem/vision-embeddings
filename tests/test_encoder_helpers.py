@@ -20,6 +20,7 @@ from vision_embeddings.encoders.hf_vision import (
     _extract_vision_output,
     _load_auto_config,
     _load_custom_model_manual,
+    _load_vision_model,
 )
 from vision_embeddings.encoders.qwen35 import (
     Qwen35Encoder,
@@ -53,6 +54,20 @@ def test_torch_hub_checkpoint_cache_is_namespaced_by_immutable_version() -> None
         _versioned_checkpoint_name("https://models.example/encoder.pt")
 
 
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://models.example/C:%5Coutside.pt?versionId=immutable",
+        "https://models.example/..%5Coutside.pt?versionId=immutable",
+        "https://models.example/%5C%5Cserver%5Cshare.pt?versionId=immutable",
+        "https://models.example/safe%3Aoutside.pt?versionId=immutable",
+    ],
+)
+def test_torch_hub_checkpoint_name_rejects_windows_path_syntax(url: str) -> None:
+    with pytest.raises(ValueError, match="safe filename"):
+        _versioned_checkpoint_name(url)
+
+
 def test_final_embedding_contract_rejects_non_finite_values() -> None:
     encoder = SimpleNamespace(num_tokens=1, embed_dim=2)
     output = torch.tensor([[[1.0, float("nan")]]])
@@ -81,6 +96,93 @@ def test_timm_preprocess_fills_the_final_batch_layout_directly() -> None:
     assert torch.equal(batch[:, 0, 0, 0], torch.tensor([3.0, 7.0]))
 
 
+def test_timm_encoder_forwards_hugging_face_download_options(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+) -> None:
+    import huggingface_hub
+    import timm
+    import timm.data
+
+    class Model:
+        def to(self, *args, **kwargs):
+            return self
+
+        def eval(self):
+            return self
+
+        def forward_features(self, batch: torch.Tensor) -> torch.Tensor:
+            return batch
+
+    download_calls = []
+    create_model_calls = []
+
+    def download(*args, **kwargs):
+        download_calls.append((args, kwargs))
+        return "checkpoint.safetensors"
+
+    def create_model(*args, **kwargs):
+        create_model_calls.append((args, kwargs))
+        return Model()
+
+    monkeypatch.setattr(huggingface_hub, "hf_hub_download", download)
+    monkeypatch.setattr(timm, "create_model", create_model)
+    monkeypatch.setattr(timm.data, "resolve_model_data_config", lambda model: {})
+    monkeypatch.setattr(
+        timm.data,
+        "create_transform",
+        lambda **kwargs: "transform",
+    )
+    monkeypatch.setattr(
+        TimmVisionEncoder,
+        "_warmup",
+        lambda self, resolution: None,
+    )
+    config = EncoderConfig(
+        model_id="owner/timm",
+        embed_dim=4,
+        num_tokens=1,
+        resolution=4,
+        loader="timm",
+        hub_name="fake_model",
+        revision="a" * 40,
+    )
+    cache_dir = tmp_path / "hub-cache"
+
+    encoder = TimmVisionEncoder(
+        config,
+        device="cpu",
+        cache_dir=cache_dir,
+        force_download=True,
+        local_files_only=True,
+        token="secret-token",
+    )
+
+    assert encoder.transform == "transform"
+    assert download_calls == [
+        (
+            ("owner/timm", "model.safetensors"),
+            {
+                "revision": "a" * 40,
+                "cache_dir": cache_dir,
+                "force_download": True,
+                "local_files_only": True,
+                "token": "secret-token",
+            },
+        )
+    ]
+    assert create_model_calls == [
+        (
+            ("fake_model",),
+            {
+                "pretrained": False,
+                "checkpoint_path": "checkpoint.safetensors",
+                "num_classes": 0,
+            },
+        )
+    ]
+
+
 def test_qwen_encoder_rejects_incompatible_pooling_before_loading() -> None:
     with pytest.raises(ValueError, match="pooling='mean'"):
         Qwen35Encoder(SimpleNamespace(pooling="none"), device="cpu")
@@ -96,16 +198,124 @@ def test_qwen_encoder_requires_a_pinned_model_revision() -> None:
         pooling="mean",
     )
 
+    encoder = Qwen35Encoder.__new__(Qwen35Encoder)
     with pytest.raises(ValueError, match="immutable 40-hex"):
-        Qwen35Encoder(config, device="cpu")
+        encoder.__init__(config, device="cpu")
+    assert encoder.config is config
+
+
+def test_qwen_load_options_reach_all_hf_acquisitions(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import transformers
+
+    calls: dict[str, tuple[str, dict[str, object]]] = {}
+
+    def processor_loader(name: str):
+        class Processor:
+            @classmethod
+            def from_pretrained(cls, model_id: str, **kwargs):
+                calls[name] = (model_id, kwargs)
+                return cls()
+
+        return Processor
+
+    vision_config = SimpleNamespace(
+        num_position_embeddings=256,
+        spatial_merge_size=2,
+    )
+
+    class Config:
+        @classmethod
+        def from_pretrained(cls, model_id: str, **kwargs):
+            calls["config"] = (model_id, kwargs)
+            return SimpleNamespace(vision_config=vision_config)
+
+    class VisionModel:
+        blocks: tuple[object, ...] = ()
+
+        @classmethod
+        def from_pretrained(cls, model_id: str, **kwargs):
+            calls["model"] = (model_id, kwargs)
+            return cls()
+
+        def to(self, _device):
+            return self
+
+        def eval(self):
+            return self
+
+    image_processor = processor_loader("image_processor")
+    video_processor = processor_loader("video_processor")
+    monkeypatch.setattr(
+        transformers.AutoImageProcessor,
+        "from_pretrained",
+        image_processor.from_pretrained,
+    )
+    monkeypatch.setattr(
+        transformers.AutoVideoProcessor,
+        "from_pretrained",
+        video_processor.from_pretrained,
+    )
+    monkeypatch.setattr(
+        transformers.Qwen3_5Config,
+        "from_pretrained",
+        Config.from_pretrained,
+    )
+    monkeypatch.setattr(
+        transformers.Qwen3_5VisionModel,
+        "from_pretrained",
+        VisionModel.from_pretrained,
+    )
+    monkeypatch.setattr(Qwen35Encoder, "_warmup", lambda self: None)
+
+    config = EncoderConfig(
+        model_id="owner/qwen",
+        embed_dim=4,
+        num_tokens=1,
+        resolution=16,
+        loader="qwen35",
+        pooling="mean",
+        revision="a" * 40,
+    )
+    cache_dir = tmp_path / "models"
+    shared_options = {
+        "cache_dir": cache_dir,
+        "force_download": True,
+        "local_files_only": True,
+        "token": "private-token",
+    }
+
+    Qwen35Encoder(
+        config,
+        device="cpu",
+        cache_dir=cache_dir,
+        force_download=True,
+        local_files_only=True,
+        token="private-token",
+    )
+
+    assert set(calls) == {
+        "image_processor",
+        "video_processor",
+        "config",
+        "model",
+    }
+    for model_id, kwargs in calls.values():
+        assert model_id == config.model_id
+        assert {name: kwargs[name] for name in shared_options} == shared_options
+    assert "private-token" not in caplog.text
 
 
 def test_torch_hub_encoder_requires_a_pinned_code_revision() -> None:
-    config = SimpleNamespace(
+    config = EncoderConfig(
         model_id="owner/model",
         embed_dim=4,
         num_tokens=1,
         resolution=16,
+        loader="torch_hub",
         frames_per_clip=1,
         hub_repo="owner/repo:main",
         hub_name="model",
@@ -115,8 +325,229 @@ def test_torch_hub_encoder_requires_a_pinned_code_revision() -> None:
         ),
     )
 
+    encoder = TorchHubEncoder.__new__(TorchHubEncoder)
     with pytest.raises(ValueError, match="immutable 40-hex"):
-        TorchHubEncoder(config, device="cpu")
+        encoder.__init__(config, device="cpu")
+    assert encoder.config is config
+
+
+def _torch_hub_load_config() -> EncoderConfig:
+    return EncoderConfig(
+        model_id="owner/model",
+        embed_dim=4,
+        num_tokens=1,
+        resolution=16,
+        loader="torch_hub",
+        frames_per_clip=1,
+        hub_repo=f"owner/repo:{'a' * 40}",
+        hub_name="model",
+        ckpt_url="https://example.test/model.pt?versionId=immutable-checkpoint",
+        encoder_key="encoder",
+    )
+
+
+def _record_torch_hub_loads(monkeypatch: pytest.MonkeyPatch):
+    class Model:
+        def load_state_dict(self, state, strict):
+            assert state == {}
+            assert strict is False
+            return SimpleNamespace(unexpected_keys=[])
+
+        def to(self, *, device):
+            assert device == "cpu"
+            return self
+
+        def eval(self):
+            return self
+
+    hub_calls = []
+    checkpoint_calls = []
+
+    def load(*args, **kwargs):
+        hub_calls.append((args, kwargs))
+        return Model() if args[1] == "model" else object()
+
+    def load_checkpoint(*args, **kwargs):
+        checkpoint_calls.append((args, kwargs))
+        return {"encoder": {}}
+
+    monkeypatch.setattr(torch.hub, "load", load)
+    monkeypatch.setattr(torch.hub, "load_state_dict_from_url", load_checkpoint)
+    monkeypatch.setattr(TorchHubEncoder, "_warmup", lambda self, resolution: None)
+    return hub_calls, checkpoint_calls
+
+
+def test_torch_hub_offline_mode_does_not_access_hub(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    hub_calls = []
+
+    def record_hub_access(*args, **kwargs):
+        hub_calls.append((args, kwargs))
+
+    monkeypatch.setattr(torch.hub, "load", record_hub_access)
+    monkeypatch.setattr(torch.hub, "load_state_dict_from_url", record_hub_access)
+
+    with pytest.raises(ValueError, match="local_files_only=True"):
+        TorchHubEncoder(
+            _torch_hub_load_config(),
+            device="cpu",
+            local_files_only=True,
+        )
+
+    assert hub_calls == []
+
+
+def test_torch_hub_forwards_reload_and_checkpoint_cache_options(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    hub_calls, checkpoint_calls = _record_torch_hub_loads(monkeypatch)
+    cache_dir = tmp_path / "hub-cache"
+    checkpoint_name = _versioned_checkpoint_name(
+        "https://example.test/model.pt?versionId=immutable-checkpoint"
+    )
+    stale_checkpoint = cache_dir / "checkpoints" / checkpoint_name
+    stale_checkpoint.parent.mkdir(parents=True)
+    stale_checkpoint.write_bytes(b"stale")
+
+    TorchHubEncoder(
+        _torch_hub_load_config(),
+        device="cpu",
+        cache_dir=cache_dir,
+        force_download=True,
+        token="private-token",
+    )
+
+    assert len(hub_calls) == 2
+    assert all(kwargs["force_reload"] is True for _, kwargs in hub_calls)
+    assert all("token" not in kwargs for _, kwargs in hub_calls)
+    assert checkpoint_calls == [
+        (
+            ("https://example.test/model.pt?versionId=immutable-checkpoint",),
+            {
+                "map_location": "cpu",
+                "weights_only": True,
+                "file_name": _versioned_checkpoint_name(
+                    "https://example.test/model.pt?versionId=immutable-checkpoint"
+                ),
+                "model_dir": str(cache_dir / "checkpoints"),
+            },
+        )
+    ]
+    assert (cache_dir / "checkpoints").is_dir()
+    assert not stale_checkpoint.exists()
+    assert "private-token" not in caplog.text
+
+
+def test_torch_hub_default_cache_behavior_is_unchanged(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    hub_calls, checkpoint_calls = _record_torch_hub_loads(monkeypatch)
+
+    TorchHubEncoder(_torch_hub_load_config(), device="cpu")
+
+    assert len(hub_calls) == 2
+    assert all(kwargs["force_reload"] is False for _, kwargs in hub_calls)
+    assert "model_dir" not in checkpoint_calls[0][1]
+
+
+def test_hf_vision_encoder_exposes_config_before_checkpoint_validation() -> None:
+    config = EncoderConfig(
+        model_id="owner/vision",
+        embed_dim=4,
+        num_tokens=1,
+        resolution=16,
+    )
+
+    encoder = HFVisionEncoder.__new__(HFVisionEncoder)
+    with pytest.raises(ValueError, match="immutable 40-hex"):
+        encoder.__init__(config, device="cpu")
+    assert encoder.config is config
+
+
+def test_hf_vision_constructor_forwards_shared_load_options(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+) -> None:
+    import transformers
+
+    import vision_embeddings.encoders.hf_vision as hf_vision
+
+    processor_calls: list[tuple[tuple[object, ...], dict[str, object]]] = []
+    model_calls: list[tuple[object, ...]] = []
+
+    class Model:
+        def to(self, *args, **kwargs):
+            return self
+
+        def eval(self):
+            return self
+
+    def load_processor(*args, **kwargs):
+        processor_calls.append((args, kwargs))
+        return SimpleNamespace()
+
+    def load_model(*args):
+        model_calls.append(args)
+        return Model()
+
+    monkeypatch.setattr(
+        transformers.AutoImageProcessor,
+        "from_pretrained",
+        load_processor,
+    )
+    monkeypatch.setattr(hf_vision, "_load_vision_model", load_model)
+    monkeypatch.setattr(HFVisionEncoder, "_warmup", lambda self, resolution: None)
+
+    config = EncoderConfig(
+        model_id="owner/vision",
+        embed_dim=4,
+        num_tokens=1,
+        resolution=16,
+        revision="a" * 40,
+        code_revision="b" * 40,
+        trust_remote_code=True,
+    )
+    cache_dir = tmp_path / "hf-cache"
+
+    HFVisionEncoder(
+        config,
+        device="cpu",
+        cache_dir=cache_dir,
+        force_download=True,
+        local_files_only=True,
+        token="secret-token",
+    )
+
+    assert processor_calls == [
+        (
+            ("owner/vision",),
+            {
+                "revision": "a" * 40,
+                "trust_remote_code": True,
+                "code_revision": "b" * 40,
+                "cache_dir": cache_dir,
+                "force_download": True,
+                "local_files_only": True,
+                "token": "secret-token",
+            },
+        )
+    ]
+    assert model_calls == [
+        (
+            "owner/vision",
+            torch.float32,
+            "a" * 40,
+            True,
+            "b" * 40,
+            cache_dir,
+            True,
+            True,
+            "secret-token",
+        )
+    ]
 
 
 def test_timm_lazy_compile_failure_restores_eager_forward(
@@ -166,6 +597,7 @@ def test_timm_lazy_compile_failure_restores_eager_forward(
     )
 
     encoder = TimmVisionEncoder(config, device="cpu", compile_model=True)
+    assert encoder.config is config
 
     assert encoder._compiled is False
     assert encoder._forward == model.forward_features
@@ -356,13 +788,16 @@ def test_hf_vision_output_rejects_unknown_pooling() -> None:
         )
 
 
-def test_remote_config_loader_repairs_integral_n_inner(
+def test_remote_config_loader_repairs_integral_n_inner_and_forwards_load_options(
     monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
 ) -> None:
     import transformers
     from transformers import dynamic_module_utils
 
     captured: dict[str, object] = {}
+    config_fetches: list[tuple[tuple[object, ...], dict[str, object]]] = []
+    class_fetches: list[tuple[tuple[object, ...], dict[str, object]]] = []
 
     class Config:
         @classmethod
@@ -370,10 +805,9 @@ def test_remote_config_loader_repairs_integral_n_inner(
             captured.update(values)
             return SimpleNamespace(name_or_path=None)
 
-    monkeypatch.setattr(
-        transformers.PreTrainedConfig,
-        "get_config_dict",
-        lambda *args, **kwargs: (
+    def get_config_dict(*args, **kwargs):
+        config_fetches.append((args, kwargs))
+        return (
             {
                 "auto_map": {
                     "AutoConfig": "owner/config-code--configuration.CustomConfig"
@@ -381,34 +815,134 @@ def test_remote_config_loader_repairs_integral_n_inner(
                 "n_inner": 2048.0,
             },
             {},
-        ),
+        )
+
+    def get_config_class(*args, **kwargs):
+        class_fetches.append((args, kwargs))
+        return Config
+
+    monkeypatch.setattr(
+        transformers.PreTrainedConfig,
+        "get_config_dict",
+        get_config_dict,
     )
     monkeypatch.setattr(
         dynamic_module_utils,
         "get_class_from_dynamic_module",
-        lambda *args, **kwargs: Config,
+        get_config_class,
     )
+    cache_dir = tmp_path / "hf-cache"
 
     config = _load_auto_config(
         "owner/model",
         "a" * 40,
         trust_remote_code=True,
         code_revision="b" * 40,
+        cache_dir=cache_dir,
+        force_download=True,
+        local_files_only=True,
+        token="secret-token",
     )
 
+    shared = {
+        "cache_dir": cache_dir,
+        "force_download": True,
+        "local_files_only": True,
+        "token": "secret-token",
+    }
+    assert config_fetches == [(("owner/model",), {"revision": "a" * 40, **shared})]
+    assert class_fetches == [
+        (
+            (
+                "owner/config-code--configuration.CustomConfig",
+                "owner/model",
+            ),
+            {
+                "revision": "a" * 40,
+                "code_revision": "b" * 40,
+                **shared,
+            },
+        )
+    ]
     assert captured["n_inner"] == 2048
     assert isinstance(captured["n_inner"], int)
     assert config.name_or_path == "owner/model"
 
 
-def test_manual_custom_loader_pins_dynamic_model_code(
+def test_vision_model_class_forwards_shared_load_options(
     monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+) -> None:
+    import transformers
+
+    import vision_embeddings.encoders.hf_vision as hf_vision
+
+    config_calls: list[tuple[object, ...]] = []
+    model_calls: list[tuple[tuple[object, ...], dict[str, object]]] = []
+    expected_model = object()
+
+    def load_config(*args):
+        config_calls.append(args)
+        return SimpleNamespace(model_type="dinov2")
+
+    def load_model(*args, **kwargs):
+        model_calls.append((args, kwargs))
+        return expected_model
+
+    monkeypatch.setattr(hf_vision, "_load_auto_config", load_config)
+    monkeypatch.setattr(transformers.Dinov2Model, "from_pretrained", load_model)
+    cache_dir = tmp_path / "hf-cache"
+
+    model = _load_vision_model(
+        "owner/model",
+        torch.float16,
+        "a" * 40,
+        trust_remote_code=False,
+        code_revision="b" * 40,
+        cache_dir=cache_dir,
+        force_download=True,
+        local_files_only=True,
+        token="secret-token",
+    )
+
+    assert model is expected_model
+    assert config_calls == [
+        (
+            "owner/model",
+            "a" * 40,
+            False,
+            "b" * 40,
+            cache_dir,
+            True,
+            True,
+            "secret-token",
+        )
+    ]
+    assert model_calls == [
+        (
+            ("owner/model",),
+            {
+                "revision": "a" * 40,
+                "dtype": torch.float16,
+                "cache_dir": cache_dir,
+                "force_download": True,
+                "local_files_only": True,
+                "token": "secret-token",
+            },
+        )
+    ]
+
+
+def test_manual_custom_loader_forwards_options_to_both_weight_fallbacks(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
 ) -> None:
     import huggingface_hub
     import safetensors.torch
     import transformers
 
     captured: dict[str, object] = {}
+    download_calls: list[tuple[tuple[object, ...], dict[str, object]]] = []
 
     class Model:
         def load_state_dict(self, state_dict, *, strict):
@@ -424,13 +958,19 @@ def test_manual_custom_loader_pins_dynamic_model_code(
         captured.update(kwargs)
         return Model()
 
+    def download(*args, **kwargs):
+        download_calls.append((args, kwargs))
+        return str(args[1])
+
     monkeypatch.setattr(transformers.AutoModel, "from_config", from_config)
+    monkeypatch.setattr(huggingface_hub, "hf_hub_download", download)
     monkeypatch.setattr(
-        huggingface_hub,
-        "hf_hub_download",
-        lambda *args, **kwargs: "model.safetensors",
+        safetensors.torch,
+        "load_file",
+        lambda path: (_ for _ in ()).throw(OSError("invalid safetensors")),
     )
-    monkeypatch.setattr(safetensors.torch, "load_file", lambda path: {})
+    monkeypatch.setattr(torch, "load", lambda *args, **kwargs: {})
+    cache_dir = tmp_path / "hf-cache"
 
     model = _load_custom_model_manual(
         "owner/model",
@@ -439,10 +979,29 @@ def test_manual_custom_loader_pins_dynamic_model_code(
         trust_remote_code=True,
         code_revision="b" * 40,
         config=SimpleNamespace(),
+        cache_dir=cache_dir,
+        force_download=True,
+        local_files_only=True,
+        token="secret-token",
     )
 
+    shared = {
+        "revision": "a" * 40,
+        "cache_dir": cache_dir,
+        "force_download": True,
+        "local_files_only": True,
+        "token": "secret-token",
+    }
     assert isinstance(model, Model)
-    assert captured["code_revision"] == "b" * 40
+    assert captured == {
+        "trust_remote_code": True,
+        "code_revision": "b" * 40,
+        "dtype": torch.float16,
+    }
+    assert download_calls == [
+        (("owner/model", "model.safetensors"), shared),
+        (("owner/model", "pytorch_model.bin"), shared),
+    ]
 
 
 class _RecordingVideoProcessor:
@@ -458,8 +1017,38 @@ class _RecordingVideoProcessor:
         return self.result
 
 
-def test_hf_video_loader_forwards_independent_code_revision(
+@pytest.mark.parametrize(
+    ("constructor_kwargs", "expected_load_options"),
+    [
+        (
+            {},
+            {
+                "cache_dir": None,
+                "force_download": False,
+                "local_files_only": False,
+                "token": None,
+            },
+        ),
+        (
+            {
+                "cache_dir": "video-cache",
+                "force_download": True,
+                "local_files_only": True,
+                "token": "hf_token",
+            },
+            {
+                "cache_dir": "video-cache",
+                "force_download": True,
+                "local_files_only": True,
+                "token": "hf_token",
+            },
+        ),
+    ],
+)
+def test_hf_video_loader_forwards_code_revision_and_load_options(
     monkeypatch: pytest.MonkeyPatch,
+    constructor_kwargs: dict[str, object],
+    expected_load_options: dict[str, object],
 ) -> None:
     import transformers
 
@@ -494,10 +1083,20 @@ def test_hf_video_loader_forwards_independent_code_revision(
         code_revision="b" * 40,
     )
 
-    HFVideoEncoder(config, device="cpu", compile_model=False)
+    encoder = HFVideoEncoder(
+        config,
+        device="cpu",
+        compile_model=False,
+        **constructor_kwargs,
+    )
 
     assert len(captured) == 2
     assert all(call["code_revision"] == "b" * 40 for call in captured)
+    assert all(
+        {name: call[name] for name in expected_load_options} == expected_load_options
+        for call in captured
+    )
+    assert encoder.config is config
 
 
 def test_hf_video_preprocess_keeps_safe_cpu_processor_outputs():

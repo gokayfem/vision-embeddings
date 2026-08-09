@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from collections import OrderedDict, defaultdict
 from types import SimpleNamespace
 from typing import Any, ClassVar
@@ -174,7 +175,13 @@ class Qwen35Encoder(BaseEncoder):
         device: str = "cuda",
         dtype: torch.dtype = torch.float16,
         compile_model: bool = False,
+        cache_dir: str | os.PathLike[str] | None = None,
+        force_download: bool = False,
+        local_files_only: bool = False,
+        token: str | bool | None = None,
     ) -> None:
+        super().__init__(config)
+
         if config.pooling != "mean":
             raise ValueError("Qwen3.5 encoder requires pooling='mean'")
         if not _is_immutable_revision(config.revision):
@@ -211,12 +218,20 @@ class Qwen35Encoder(BaseEncoder):
             trust_remote_code=config.trust_remote_code,
             code_revision=code_revision,
             backend="torchvision",
+            cache_dir=cache_dir,
+            force_download=force_download,
+            local_files_only=local_files_only,
+            token=token,
         )
         self.video_processor = AutoVideoProcessor.from_pretrained(
             config.model_id,
             revision=revision,
             trust_remote_code=config.trust_remote_code,
             code_revision=code_revision,
+            cache_dir=cache_dir,
+            force_download=force_download,
+            local_files_only=local_files_only,
+            token=token,
         )
 
         vision_config = Qwen3_5Config.from_pretrained(
@@ -224,6 +239,10 @@ class Qwen35Encoder(BaseEncoder):
             revision=revision,
             trust_remote_code=config.trust_remote_code,
             code_revision=code_revision,
+            cache_dir=cache_dir,
+            force_download=force_download,
+            local_files_only=local_files_only,
+            token=token,
         ).vision_config
         vision_config._attn_implementation = "sdpa"
         self._num_grid_per_side = int(vision_config.num_position_embeddings**0.5)
@@ -253,6 +272,10 @@ class Qwen35Encoder(BaseEncoder):
                 code_revision=code_revision,
                 dtype=self._dtype,
                 key_mapping={r"^model\.visual\.": ""},
+                cache_dir=cache_dir,
+                force_download=force_download,
+                local_files_only=local_files_only,
+                token=token,
             )
             .to(self._device)
             .eval()

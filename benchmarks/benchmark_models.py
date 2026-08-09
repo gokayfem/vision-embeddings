@@ -541,6 +541,7 @@ def _run_pipeline_check(
             "streaming": True,
             "revision": dataset_config.revision,
             "trust_remote_code": False,
+            "token": None,
         }
         if dataset_id != dataset_config.hf_id or kwargs != expected:
             raise RuntimeError("pipeline check received an unexpected stream identity")

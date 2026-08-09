@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import importlib.machinery
 import logging
+import os
 import sys
 import types
 from collections.abc import Mapping
@@ -164,15 +165,30 @@ def _load_auto_config(
     revision: str | None,
     trust_remote_code: bool,
     code_revision: str | None,
+    cache_dir: str | os.PathLike[str] | None,
+    force_download: bool,
+    local_files_only: bool,
+    token: str | bool | None,
 ) -> Any:
     from transformers import AutoConfig, PreTrainedConfig
 
     if not trust_remote_code:
-        return AutoConfig.from_pretrained(model_id, revision=revision)
+        return AutoConfig.from_pretrained(
+            model_id,
+            revision=revision,
+            cache_dir=cache_dir,
+            force_download=force_download,
+            local_files_only=local_files_only,
+            token=token,
+        )
 
     config_dict, _ = PreTrainedConfig.get_config_dict(
         model_id,
         revision=revision,
+        cache_dir=cache_dir,
+        force_download=force_download,
+        local_files_only=local_files_only,
+        token=token,
     )
     auto_map = config_dict.get("auto_map")
     reference = auto_map.get("AutoConfig") if isinstance(auto_map, Mapping) else None
@@ -182,6 +198,10 @@ def _load_auto_config(
             revision=revision,
             trust_remote_code=True,
             code_revision=code_revision,
+            cache_dir=cache_dir,
+            force_download=force_download,
+            local_files_only=local_files_only,
+            token=token,
         )
 
     # Transformers 5 validates remote config dataclasses strictly. The pinned
@@ -197,6 +217,10 @@ def _load_auto_config(
         model_id,
         revision=revision,
         code_revision=code_revision,
+        cache_dir=cache_dir,
+        force_download=force_download,
+        local_files_only=local_files_only,
+        token=token,
     )
     config = config_class.from_dict(config_dict)
     config.name_or_path = model_id
@@ -209,6 +233,10 @@ def _load_vision_model(
     revision: str | None,
     trust_remote_code: bool,
     code_revision: str | None,
+    cache_dir: str | os.PathLike[str] | None,
+    force_download: bool,
+    local_files_only: bool,
+    token: str | bool | None,
 ) -> torch.nn.Module:
     from transformers import AutoModel
 
@@ -217,6 +245,10 @@ def _load_vision_model(
         revision,
         trust_remote_code,
         code_revision,
+        cache_dir,
+        force_download,
+        local_files_only,
+        token,
     )
     model_type = getattr(config, "model_type", "")
     if model_type == "jina_clip":
@@ -229,6 +261,10 @@ def _load_vision_model(
             model_id,
             revision=revision,
             code_revision=code_revision,
+            cache_dir=cache_dir,
+            force_download=force_download,
+            local_files_only=local_files_only,
+            token=token,
         )
         return cls.from_pretrained(
             model_id,
@@ -236,6 +272,10 @@ def _load_vision_model(
             revision=revision,
             dtype=dtype,
             use_safetensors=True,
+            cache_dir=cache_dir,
+            force_download=force_download,
+            local_files_only=local_files_only,
+            token=token,
         )
 
     # Pure vision architectures — load directly, all keys match.
@@ -247,6 +287,10 @@ def _load_vision_model(
             model_id,
             revision=revision,
             dtype=dtype,
+            cache_dir=cache_dir,
+            force_download=force_download,
+            local_files_only=local_files_only,
+            token=token,
         )
 
     # CLIP / SigLIP — load the *full* model (vision+text), then detach
@@ -259,6 +303,10 @@ def _load_vision_model(
             dtype=dtype,
             trust_remote_code=trust_remote_code,
             code_revision=code_revision,
+            cache_dir=cache_dir,
+            force_download=force_download,
+            local_files_only=local_files_only,
+            token=token,
         )
         return full.vision_model
 
@@ -283,6 +331,10 @@ def _load_vision_model(
                 code_revision=model_code_revision,
                 device_map=None,
                 low_cpu_mem_usage=False,
+                cache_dir=cache_dir,
+                force_download=force_download,
+                local_files_only=local_files_only,
+                token=token,
             )
         except (ImportError, ModuleNotFoundError) as exc:
             if "flash_attn" not in str(exc):
@@ -297,6 +349,10 @@ def _load_vision_model(
                 code_revision=model_code_revision,
                 device_map=None,
                 low_cpu_mem_usage=False,
+                cache_dir=cache_dir,
+                force_download=force_download,
+                local_files_only=local_files_only,
+                token=token,
             )
 
     try:
@@ -313,6 +369,10 @@ def _load_vision_model(
             trust_remote_code,
             model_code_revision,
             config,
+            cache_dir,
+            force_download,
+            local_files_only,
+            token,
         )
 
     return full.vision_model if hasattr(full, "vision_model") else full
@@ -325,6 +385,10 @@ def _load_custom_model_manual(
     trust_remote_code: bool,
     code_revision: str | None,
     config: Any,
+    cache_dir: str | os.PathLike[str] | None,
+    force_download: bool,
+    local_files_only: bool,
+    token: str | bool | None,
 ) -> torch.nn.Module:
     """Last-resort loader for custom models that break with lazy init."""
     from huggingface_hub import hf_hub_download
@@ -341,10 +405,26 @@ def _load_custom_model_manual(
 
     # Load weights from safetensors (preferred) or pytorch bin.
     try:
-        weight_path = hf_hub_download(model_id, "model.safetensors", revision=revision)
+        weight_path = hf_hub_download(
+            model_id,
+            "model.safetensors",
+            revision=revision,
+            cache_dir=cache_dir,
+            force_download=force_download,
+            local_files_only=local_files_only,
+            token=token,
+        )
         state_dict = load_safetensors(weight_path)
     except Exception:
-        weight_path = hf_hub_download(model_id, "pytorch_model.bin", revision=revision)
+        weight_path = hf_hub_download(
+            model_id,
+            "pytorch_model.bin",
+            revision=revision,
+            cache_dir=cache_dir,
+            force_download=force_download,
+            local_files_only=local_files_only,
+            token=token,
+        )
         state_dict = torch.load(weight_path, map_location="cpu", weights_only=True)
 
     incompatible = model.load_state_dict(state_dict, strict=False)
@@ -373,9 +453,15 @@ class HFVisionEncoder(BaseEncoder):
         config: EncoderConfig,
         device: str = "cuda",
         dtype: torch.dtype = torch.float16,
-        compile_model: bool = True,
+        compile_model: bool = False,
         use_dali: bool = False,
+        cache_dir: str | os.PathLike[str] | None = None,
+        force_download: bool = False,
+        local_files_only: bool = False,
+        token: str | bool | None = None,
     ) -> None:
+        super().__init__(config)
+
         from transformers import AutoImageProcessor
 
         self.model_id = config.model_id
@@ -407,6 +493,10 @@ class HFVisionEncoder(BaseEncoder):
             revision=revision,
             trust_remote_code=config.trust_remote_code,
             code_revision=code_revision,
+            cache_dir=cache_dir,
+            force_download=force_download,
+            local_files_only=local_files_only,
+            token=token,
         )
         self.model = _load_vision_model(
             config.model_id,
@@ -414,6 +504,10 @@ class HFVisionEncoder(BaseEncoder):
             revision,
             config.trust_remote_code,
             code_revision,
+            cache_dir,
+            force_download,
+            local_files_only,
+            token,
         )
         self._model_input_name = config.model_input_name
         self._output_field = config.output_field

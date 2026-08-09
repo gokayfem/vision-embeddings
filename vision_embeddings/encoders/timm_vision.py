@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from collections.abc import Mapping
 from typing import Any
 
@@ -78,7 +79,13 @@ class TimmVisionEncoder(BaseEncoder):
         device: str = "cuda",
         dtype: torch.dtype = torch.float16,
         compile_model: bool = False,
+        cache_dir: str | os.PathLike[str] | None = None,
+        force_download: bool = False,
+        local_files_only: bool = False,
+        token: str | bool | None = None,
     ) -> None:
+        super().__init__(config)
+
         try:
             import timm
             from timm.data import create_transform, resolve_model_data_config
@@ -109,6 +116,10 @@ class TimmVisionEncoder(BaseEncoder):
             config.model_id,
             "model.safetensors",
             revision=config.revision,
+            cache_dir=cache_dir,
+            force_download=force_download,
+            local_files_only=local_files_only,
+            token=token,
         )
         model = timm.create_model(
             config.hub_name,

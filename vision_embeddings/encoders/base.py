@@ -7,6 +7,7 @@ from typing import Any
 
 import torch
 
+from ..config import EncoderConfig
 from ..media import MediaInput
 
 
@@ -23,6 +24,9 @@ class BaseEncoder(ABC):
     model_id: str
     embed_dim: int
     num_tokens: int
+
+    def __init__(self, config: EncoderConfig) -> None:
+        self.config = config
 
     @abstractmethod
     def encode_batch(self, media: list[MediaInput]) -> torch.Tensor:

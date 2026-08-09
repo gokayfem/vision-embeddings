@@ -105,9 +105,15 @@ def _install_offline_boundaries(
     monkeypatch: pytest.MonkeyPatch,
     dataset: list[dict],
     records: list[tuple[int, dict[str, torch.Tensor], list[dict]]],
+    expected_hf_token: str | None = None,
 ) -> None:
     monkeypatch.setattr(pipeline, "HfApi", _OfflineApi)
-    monkeypatch.setattr(pipeline, "load_dataset", lambda *args, **kwargs: iter(dataset))
+
+    def load_offline_dataset(*args: object, **kwargs: object):
+        assert kwargs["token"] == expected_hf_token
+        return iter(dataset)
+
+    monkeypatch.setattr(pipeline, "load_dataset", load_offline_dataset)
     monkeypatch.setattr(pipeline, "tqdm", lambda *args, **kwargs: _Progress())
     monkeypatch.setattr(pipeline, "upload_shard_batched", _capture_uploads(records))
     monkeypatch.setattr(
@@ -131,8 +137,14 @@ def _process(
     max_images: int = 0,
     frames_per_clip: int = 1,
     video_backend: str = "pyav",
+    hf_token: str | None = None,
 ) -> None:
-    _install_offline_boundaries(monkeypatch, dataset, records)
+    _install_offline_boundaries(
+        monkeypatch,
+        dataset,
+        records,
+        expected_hf_token=hf_token,
+    )
     pipeline.process_dataset(
         encoder=encoder,  # type: ignore[arg-type]
         dataset_config=dataset_config
@@ -158,6 +170,23 @@ def _process(
         max_images=max_images,
         num_prep_workers=2,
         video_backend=video_backend,
+        hf_token=hf_token,
+    )
+
+
+def test_hf_token_authenticates_the_streamed_input_dataset(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    _process(
+        monkeypatch,
+        tmp_path,
+        [{"image": Image.new("RGB", (12, 12), color=1)}],
+        _Encoder(),
+        [],
+        shard_size=1,
+        batch_size=1,
+        hf_token="private-dataset-token",
     )
 
 

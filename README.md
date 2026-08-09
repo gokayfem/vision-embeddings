@@ -53,14 +53,14 @@ pathology, remote sensing, and short/long video.
 
 ```python
 from vision_embeddings import (
-    create_encoder,
+    AutoVisionEncoder,
     get_dataset,
-    process_dataset,
     get_encoder_config,
+    process_dataset,
 )
 
-# Create encoder
-encoder = create_encoder("siglip2-so400m-384")
+# Exact registered preset names load directly
+encoder = AutoVisionEncoder.from_pretrained("siglip2-so400m-384")
 enc_config = get_encoder_config("siglip2-so400m-384")
 
 # Process a dataset -> shards -> HuggingFace Hub
@@ -81,24 +81,87 @@ decoder follows the encoder's selected CUDA device.
 Unsupported codecs and inline video bytes fall back to PyAV without dropping the
 sample.
 
-### Custom Encoder
+`AutoVisionEncoder.from_pretrained()` first matches an exact registered preset
+name. Any other source must be a local descriptor JSON file, a local descriptor
+directory, or a Hub descriptor repo containing `vision_encoder_config.json`.
+It never reads a raw upstream model's `config.json` or infers an encoder
+descriptor from a raw upstream model repo. `create_encoder(name, ...)` remains
+the registry-only shortcut for registered presets and delegates to
+`AutoVisionEncoder`.
+All public construction paths use eager execution by default; pass
+`compile_model=True` explicitly to opt into `torch.compile`.
+
+`cache_dir`, `force_download`, `local_files_only`, and `token` apply to both the
+descriptor and downstream Hugging Face model, processor, and checkpoint loads.
+The GitHub-backed `torch_hub` loader rejects `local_files_only=True` rather than
+silently accessing the network, and never forwards or logs a Hugging Face token.
+
+### Encoder Descriptor Save/Load
 
 ```python
-from vision_embeddings import register_encoder, EncoderConfig
+from vision_embeddings import AutoVisionEncoder, EncoderConfig, get_encoder_config
 
-register_encoder(
-    "my-vit",
-    EncoderConfig(
-        model_id="my-org/my-vit",
-        embed_dim=768,
-        num_tokens=196,
-        resolution=224,
-        revision="<immutable-40-hex-commit>",
-    ),
-)
+descriptor_dir = "./siglip2-descriptor"
+config = get_encoder_config("siglip2-so400m-384")
+config.save_pretrained(descriptor_dir)
 
-encoder = create_encoder("my-vit")
+loaded_config = EncoderConfig.from_pretrained(descriptor_dir)
+encoder = AutoVisionEncoder.from_config(loaded_config)
 ```
+
+`save_pretrained()` above is descriptor-only: it writes
+`./siglip2-descriptor/vision_encoder_config.json` and does not serialize model
+weights. The one-step equivalent for loading the descriptor and constructing
+the encoder is `AutoVisionEncoder.from_pretrained(descriptor_dir)`.
+
+For a descriptor stored on the Hub, select its repo revision independently:
+
+```python
+encoder = AutoVisionEncoder.from_pretrained(
+    "your-org/siglip2-descriptor",
+    config_revision="descriptor-branch-or-commit",
+)
+```
+
+`config_revision` selects the revision of the descriptor repo. It does not
+replace the loaded `EncoderConfig.revision`, which remains the pinned immutable
+upstream checkpoint revision used to load model weights.
+
+External descriptors cannot grant themselves permission to execute code. A
+descriptor with `trust_remote_code=true` or `loader="torch_hub"` is rejected
+unless the caller passes `trust_remote_code=True` after auditing its pinned
+`model_id`, `revision`, `code_revision`, and `hub_repo`. Exact package-owned
+presets retain their audited consent; custom or overwritten registry entries do
+not inherit it.
+
+### Custom Encoder
+
+Register a loader class independently from named preset registration:
+
+```python
+from vision_embeddings import AutoVisionEncoder, EncoderConfig, HFVisionEncoder
+
+
+class MyVisionEncoder(HFVisionEncoder):
+    """Project-specific HF vision encoder implementation."""
+
+
+AutoVisionEncoder.register("my_hf_vision", MyVisionEncoder)
+
+config = EncoderConfig(
+    model_id="google/siglip2-so400m-patch14-384",
+    embed_dim=1152,
+    num_tokens=729,
+    resolution=384,
+    loader="my_hf_vision",
+    revision="e8e487298228002f3d8a82e0cd5c8ea9c567f57f",
+)
+encoder = AutoVisionEncoder.from_config(config)
+```
+
+`AutoVisionEncoder.register()` extends loader dispatch; it does not add a named
+preset. Use `register_encoder()` to add a named preset for the registry-only
+`create_encoder()` convenience surface.
 
 ### Custom Dataset
 
