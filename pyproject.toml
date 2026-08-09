@@ -5,12 +5,26 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "vision-embeddings"
 dynamic = ["version"]
-description = "Extract, cache, and upload vision encoder embeddings from VLM training datasets"
+description = "High-throughput, resume-safe vision and video embedding pipelines for VLM datasets"
 readme = "README.md"
 license = "Apache-2.0"
 requires-python = ">=3.10"
 authors = [{ name = "Gokay Aydogan" }]
-keywords = ["vision", "embeddings", "vlm", "siglip", "clip", "vjepa"]
+keywords = [
+    "vision",
+    "video",
+    "embeddings",
+    "vlm",
+    "multimodal",
+    "huggingface",
+    "pytorch",
+    "safetensors",
+    "siglip",
+    "clip",
+    "dinov2",
+    "vjepa",
+    "qwen",
+]
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Intended Audience :: Science/Research",
@@ -61,7 +75,10 @@ select = ["E4", "E7", "E9", "F", "I", "UP", "RUF100"]
 vision-embeddings = "vision_embeddings.__main__:main"
 
 [project.urls]
+Homepage = "https://github.com/gokayfem/vision-embeddings"
 Repository = "https://github.com/gokayfem/vision-embeddings"
+Issues = "https://github.com/gokayfem/vision-embeddings/issues"
+Citation = "https://github.com/gokayfem/vision-embeddings/blob/main/CITATION.cff"
 
 [tool.setuptools.packages.find]
 include = ["vision_embeddings*"]

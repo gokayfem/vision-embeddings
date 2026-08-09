@@ -1,0 +1,23 @@
+cff-version: 1.2.0
+message: "If you use vision-embeddings in your work, please cite it using the metadata below."
+type: software
+title: "vision-embeddings"
+version: "0.1.0"
+date-released: 2026-08-09
+authors:
+  - family-names: "Aydoğan"
+    given-names: "Gökay"
+    orcid: "https://orcid.org/0000-0002-2343-9433"
+abstract: "A high-throughput, reproducible pipeline for extracting, sharding, resuming, and publishing image and video encoder embeddings from vision-language model datasets."
+keywords:
+  - vision embeddings
+  - video embeddings
+  - vision-language models
+  - Hugging Face
+  - PyTorch
+  - Safetensors
+  - feature extraction
+  - dataset processing
+license: Apache-2.0
+repository-code: "https://github.com/gokayfem/vision-embeddings"
+url: "https://github.com/gokayfem/vision-embeddings"
